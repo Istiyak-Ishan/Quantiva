@@ -470,3 +470,50 @@ class TestHardwareInspectorDetect:
         assert profile.total_vram_gb == pytest.approx(16.0, abs=0.01)
         rec = _classify_tier(profile)
         assert rec.tier == "powerful"
+
+    def test_cpu_model_reads_windows_registry_without_wmic(self, monkeypatch):
+        """BUG-10: Windows CPU probe reads ProcessorNameString via winreg without wmic."""
+        from types import ModuleType
+        from app.core.hardware import _get_cpu_model
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        fake_winreg = ModuleType("winreg")
+        fake_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+        fake_winreg.OpenKey = lambda hive, subkey: _FakeKey()
+        fake_winreg.QueryValueEx = lambda key, name: (
+            "AMD Ryzen 9 7950X 16-Core Processor  ",
+            1,
+        )
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+        def _forbid_subprocess(*args, **kwargs):
+            raise AssertionError("wmic subprocess must not be called")
+
+        with patch("subprocess.run", side_effect=_forbid_subprocess):
+            assert _get_cpu_model() == "AMD Ryzen 9 7950X 16-Core Processor"
+
+    def test_cpu_model_falls_back_to_platform_processor(self, monkeypatch):
+        """BUG-10: _get_cpu_model falls back to platform.processor() when winreg fails."""
+        from types import ModuleType
+        from app.core.hardware import _get_cpu_model
+
+        fake_winreg = ModuleType("winreg")
+        fake_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+
+        def _raise_reg(*_args, **_kwargs):
+            raise OSError("registry unavailable")
+
+        fake_winreg.OpenKey = _raise_reg
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+        monkeypatch.setattr("platform.processor", lambda: "Intel64 Family 6 Model 158")
+
+        assert _get_cpu_model() == "Intel64 Family 6 Model 158"

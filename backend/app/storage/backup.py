@@ -9,8 +9,10 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -27,6 +29,19 @@ from app.config import (
     bootstrap_config_path,
     ensure_data_directories,
     settings,
+)
+from app.storage.zip_security import (
+    MAX_ARCHIVE_ENTRY_BYTES,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    MAX_COMPRESSION_RATIO,
+    MAX_METADATA_ENTRY_BYTES,
+    RATIO_CHECK_MIN_BYTES,
+    atomic_replace_directory,
+    read_zip_member_bounded,
+    safe_extract_zip,
+    safe_resolve_relative,
+    stream_hash_zip_member,
+    validate_zip_members,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,34 +116,115 @@ def _compute_sha256(data_or_path: bytes | Path) -> str:
     return hasher.hexdigest()
 
 
-def _pause_local_job_manager() -> None:
-    """Attempt to gracefully pause or stop active LocalJobManager workers."""
+@dataclass
+class _RuntimeLifecycleState:
+    """Captures active runtime services prior to maintenance teardown."""
+
+    job_manager: Any | None = None
+    restart_job_manager: bool = False
+    restart_vector_store: bool = False
+    ctx_was_started: bool = False
+    worker_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_job_manager_safe() -> Any | None:
     try:
         from app.jobs.manager import get_local_job_manager
 
-        mgr = get_local_job_manager()
-        if mgr and getattr(mgr, "is_started", False):
-            try:
-                asyncio.get_running_loop()
-                asyncio.ensure_future(mgr.stop(timeout_seconds=5.0))
-            except RuntimeError:
-                asyncio.run(mgr.stop(timeout_seconds=5.0))
-            logger.info("Paused active LocalJobManager for maintenance operation.")
-    except Exception as exc:
-        logger.debug("LocalJobManager not active or could not be paused: %s", exc)
+        return get_local_job_manager()
+    except Exception:
+        return None
 
 
-def _close_active_handles() -> None:
-    """Release active vector store handles, database connections, and caches."""
-    _pause_local_job_manager()
+def _pause_local_job_manager() -> tuple[Any | None, bool, asyncio.AbstractEventLoop | None]:
+    """Gracefully stop active LocalJobManager workers and wait for completion."""
+    mgr = _get_job_manager_safe()
+    if mgr is None or getattr(mgr, "is_started", False) is not True:
+        return mgr, False, None
+
+    raw_loop = getattr(mgr, "loop", None)
+    worker_loop: asyncio.AbstractEventLoop | None = (
+        raw_loop if isinstance(raw_loop, asyncio.AbstractEventLoop) else None
+    )
+    if worker_loop is not None and worker_loop.is_running():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is worker_loop:
+            raise RuntimeError(
+                "Synchronous workspace maintenance cannot run inside the active event loop "
+                "while LocalJobManager is running; await restore_backup_async or "
+                "migrate_data_directory_async instead."
+            )
+        maybe_coro = mgr.stop(timeout_seconds=5.0)
+        if inspect.iscoroutine(maybe_coro):
+            future = asyncio.run_coroutine_threadsafe(maybe_coro, worker_loop)
+            future.result(timeout=10.0)
+    else:
+        maybe_coro = mgr.stop(timeout_seconds=5.0)
+        if inspect.iscoroutine(maybe_coro):
+            asyncio.run(maybe_coro)
+
+    logger.info("Stopped active LocalJobManager for maintenance operation.")
+    return mgr, True, worker_loop
+
+
+async def _pause_local_job_manager_async() -> tuple[Any | None, bool, asyncio.AbstractEventLoop | None]:
+    """Async teardown: await LocalJobManager.stop cleanly on its owning event loop."""
+    mgr = _get_job_manager_safe()
+    if mgr is None or getattr(mgr, "is_started", False) is not True:
+        return mgr, False, None
+
+    raw_loop = getattr(mgr, "loop", None)
+    worker_loop: asyncio.AbstractEventLoop | None = (
+        raw_loop if isinstance(raw_loop, asyncio.AbstractEventLoop) else None
+    )
+    running_loop = asyncio.get_running_loop()
+    maybe_coro = mgr.stop(timeout_seconds=5.0)
+    if (
+        worker_loop is not None
+        and worker_loop is not running_loop
+        and worker_loop.is_running()
+        and inspect.iscoroutine(maybe_coro)
+    ):
+        future = asyncio.run_coroutine_threadsafe(maybe_coro, worker_loop)
+        await asyncio.wrap_future(future)
+    else:
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+        worker_loop = running_loop
+
+    logger.info("Stopped active LocalJobManager for async maintenance operation.")
+    return mgr, True, worker_loop
+
+
+def _release_shared_handles_after_job_stop() -> tuple[bool, bool]:
+    """Close vector client singleton, dispose SQLite engine, and detach LocalCache."""
+    restart_vector = False
+    ctx_was_started = False
 
     try:
         from app.core.application_context import get_application_context
 
         ctx = get_application_context()
+        ctx_was_started = getattr(ctx, "_is_started", False) is True
+        if ctx.get_vector_client() is not None:
+            restart_vector = True
         ctx.close_vector_client()
     except Exception as exc:
-        logger.debug("Error releasing vector store client: %s", exc)
+        logger.debug("Error releasing ApplicationContext vector store client: %s", exc)
+
+    try:
+        from app.storage.vector_store import VectorStoreManager
+
+        singleton = getattr(VectorStoreManager, "_instance", None)
+        if singleton is not None and getattr(singleton, "is_started", False) is True:
+            restart_vector = True
+            singleton.close()
+    except Exception as exc:
+        logger.debug("Error closing singleton VectorStoreManager: %s", exc)
 
     try:
         from app.storage.database import engine
@@ -138,33 +234,201 @@ def _close_active_handles() -> None:
         logger.debug("Error disposing database engine: %s", exc)
 
     try:
-        from app.storage.local_cache import reset_local_cache
+        from app.storage.local_cache import release_local_cache
 
-        reset_local_cache()
+        release_local_cache()
     except Exception as exc:
-        logger.debug("Error resetting local cache: %s", exc)
+        logger.debug("Error releasing local cache: %s", exc)
+
+    return restart_vector, ctx_was_started
 
 
-def _reinitialize_system() -> None:
-    """Run database initialization and re-spin ApplicationContext."""
+def _close_active_handles() -> _RuntimeLifecycleState:
+    """Release active job workers, vector client, SQLite engine, and in-memory cache."""
+    mgr, restart_job_manager, worker_loop = _pause_local_job_manager()
+    restart_vector, ctx_was_started = _release_shared_handles_after_job_stop()
+    return _RuntimeLifecycleState(
+        job_manager=mgr,
+        restart_job_manager=restart_job_manager,
+        restart_vector_store=restart_vector,
+        ctx_was_started=ctx_was_started,
+        worker_loop=worker_loop,
+    )
+
+
+async def _close_active_handles_async() -> _RuntimeLifecycleState:
+    """Async counterpart to :func:`_close_active_handles`."""
+    mgr, restart_job_manager, worker_loop = await _pause_local_job_manager_async()
+    restart_vector, ctx_was_started = await asyncio.to_thread(
+        _release_shared_handles_after_job_stop
+    )
+    return _RuntimeLifecycleState(
+        job_manager=mgr,
+        restart_job_manager=restart_job_manager,
+        restart_vector_store=restart_vector,
+        ctx_was_started=ctx_was_started,
+        worker_loop=worker_loop,
+    )
+
+
+def _rebind_and_prepare_runtime(
+    target_data_dir: Path | str | None = None,
+    state: _RuntimeLifecycleState | None = None,
+    *,
+    restart_vector_store: bool | None = None,
+) -> tuple[Any, Any, Any, Any]:
+    """Rebind database engine, initialize schema, refresh ApplicationContext and stores."""
+    resolved_dir = Path(target_data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+
+    from app.storage.database import initialize_database, rebind_database
+    from app.storage.local_cache import release_local_cache
+    from app.storage.sparse_store import SQLiteSparseIndex
+
+    new_engine = rebind_database(resolved_dir)
+    initialize_database(new_engine)
+    release_local_cache()
+
     try:
-        from app.storage.database import engine, initialize_database
+        from app.core.knowledge_bases import reset_knowledge_base_service
+        from app.core.model_studio import reset_model_studio_service
 
-        initialize_database(engine)
+        reset_knowledge_base_service()
+        reset_model_studio_service()
     except Exception as exc:
-        logger.warning("Error running database initialization after restore: %s", exc)
+        logger.debug("Error resetting core service singletons: %s", exc)
 
+    from app.core.application_context import get_application_context, reset_application_context
+
+    reset_application_context()
+    ctx = get_application_context()
+    ctx.startup()
+
+    fresh_sparse = SQLiteSparseIndex(new_engine)
+    ctx.set_sparse_index(fresh_sparse)
+
+    should_start_vector = (
+        restart_vector_store
+        if restart_vector_store is not None
+        else (True if state is None else (state.restart_vector_store or state.ctx_was_started))
+    )
+    vec_mgr = None
+    if should_start_vector:
+        from app.storage.vector_store import VectorStoreManager
+
+        vec_mgr = VectorStoreManager(data_dir=resolved_dir)
+        vec_mgr.start()
+        ctx.set_vector_client(vec_mgr)
+
+    mgr = state.job_manager if state is not None else _get_job_manager_safe()
+    if mgr is not None:
+        mgr.sparse_store = fresh_sparse
+        if vec_mgr is not None and getattr(mgr, "vector_store", None) is not None:
+            mgr.vector_store.manager = vec_mgr
+        for handler in getattr(mgr, "_handlers", {}).values():
+            if hasattr(handler, "data_dir"):
+                handler.data_dir = resolved_dir
+            if hasattr(handler, "sparse_store"):
+                handler.sparse_store = fresh_sparse
+            if vec_mgr is not None and getattr(handler, "vector_store", None) is not None:
+                handler.vector_store.manager = vec_mgr
+
+    return ctx, new_engine, vec_mgr, mgr
+
+
+def _reinitialize_system(
+    target_data_dir: Path | str | None = None,
+    state: _RuntimeLifecycleState | None = None,
+    *,
+    restart_vector_store: bool | None = None,
+) -> None:
+    """Rebind database, initialize schema, and restart vector store / job workers."""
     try:
-        from app.core.application_context import get_application_context, reset_application_context
-
-        reset_application_context()
-        ctx = get_application_context()
-        ctx.startup()
+        _, _, _, mgr = _rebind_and_prepare_runtime(
+            target_data_dir,
+            state,
+            restart_vector_store=restart_vector_store,
+        )
     except Exception as exc:
-        logger.warning("Error restarting ApplicationContext after restore: %s", exc)
+        logger.warning("Error reinitializing runtime services: %s", exc)
+        return
+
+    if state is not None and state.restart_job_manager and mgr is not None:
+        worker_loop = state.worker_loop
+        maybe_coro = mgr.start()
+        if inspect.iscoroutine(maybe_coro):
+            if (
+                isinstance(worker_loop, asyncio.AbstractEventLoop)
+                and worker_loop.is_running()
+            ):
+                asyncio.run_coroutine_threadsafe(maybe_coro, worker_loop).result(
+                    timeout=10.0
+                )
+            else:
+                asyncio.run(maybe_coro)
+
+
+async def _reinitialize_system_async(
+    target_data_dir: Path | str | None = None,
+    state: _RuntimeLifecycleState | None = None,
+    *,
+    restart_vector_store: bool | None = None,
+) -> None:
+    """Async counterpart to :func:`_reinitialize_system`."""
+    try:
+        _, _, _, mgr = await asyncio.to_thread(
+            _rebind_and_prepare_runtime,
+            target_data_dir,
+            state,
+            restart_vector_store=restart_vector_store,
+        )
+    except Exception as exc:
+        logger.warning("Error reinitializing runtime services: %s", exc)
+        return
+
+    if state is not None and state.restart_job_manager and mgr is not None:
+        maybe_coro = mgr.start()
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
 
 
 # ── 1. Hot Backup ─────────────────────────────────────────────────────────────
+
+def _suspend_vector_store_for_snapshot(root: Path) -> bool:
+    """Temporarily close an active VectorStoreManager targeting *root* during backup packing."""
+    try:
+        from app.storage.vector_store import VectorStoreManager
+
+        singleton = getattr(VectorStoreManager, "_instance", None)
+        if singleton is not None and getattr(singleton, "is_started", False) is True:
+            expected_dir = LocalDataPaths(root).vector_store.resolve()
+            if Path(singleton.store_dir).resolve() == expected_dir:
+                try:
+                    from app.core.application_context import get_application_context
+
+                    get_application_context().close_vector_client()
+                except Exception:
+                    pass
+                singleton.close()
+                return True
+    except Exception as exc:
+        logger.debug("Could not suspend VectorStoreManager for snapshot: %s", exc)
+    return False
+
+
+def _resume_vector_store_after_snapshot(root: Path) -> None:
+    """Reopen VectorStoreManager after snapshot packing completes."""
+    try:
+        from app.core.application_context import get_application_context
+        from app.storage.vector_store import VectorStoreManager
+
+        vec_mgr = VectorStoreManager(data_dir=root)
+        vec_mgr.start()
+        ctx = get_application_context()
+        if getattr(ctx, "_is_started", False) is True:
+            ctx.set_vector_client(vec_mgr)
+    except Exception as exc:
+        logger.warning("Failed resuming VectorStoreManager after snapshot: %s", exc)
+
 
 def create_backup(
     include_models: bool = False,
@@ -193,6 +457,7 @@ def create_backup(
     final_archive_path = dest / archive_name
 
     temp_dir = Path(tempfile.mkdtemp(prefix="quantiva_backup_temp_"))
+    vector_was_suspended = _suspend_vector_store_for_snapshot(root)
     try:
         files_to_pack: list[tuple[Path, str]] = []
 
@@ -220,10 +485,10 @@ def create_backup(
                     rel = p.relative_to(root).as_posix()
                     files_to_pack.append((p, rel))
 
-        # 3. Package vector_store/
+        # 3. Package vector_store/ (skip advisory lock files held by embedded Qdrant)
         if paths.vector_store.is_dir():
             for p in sorted(paths.vector_store.rglob("*")):
-                if p.is_file():
+                if p.is_file() and p.name != ".lock":
                     rel = p.relative_to(root).as_posix()
                     files_to_pack.append((p, rel))
 
@@ -276,12 +541,21 @@ def create_backup(
         )
         return final_archive_path
     finally:
+        if vector_was_suspended:
+            _resume_vector_store_after_snapshot(root)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 # ── 2. Safe Restore ───────────────────────────────────────────────────────────
 
-def verify_backup_archive(archive_path: Path | str) -> dict[str, Any]:
+def verify_backup_archive(
+    archive_path: Path | str,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> dict[str, Any]:
     """Validate archive integrity, manifest, schema version, and SHA-256 checksums.
 
     Raises:
@@ -296,22 +570,45 @@ def verify_backup_archive(archive_path: Path | str) -> dict[str, Any]:
         raise ValueError(f"Invalid backup archive: '{archive}' is not a valid zip file")
 
     with zipfile.ZipFile(archive, "r") as zf:
-        names = set(zf.namelist())
-        if "manifest.json" not in names:
+        members = validate_zip_members(
+            zf,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
+        file_members = {
+            member.filename: member
+            for member in members
+            if not member.is_dir()
+        }
+        if "manifest.json" not in file_members:
             raise ValueError(
                 f"Invalid backup archive '{archive.name}': manifest.json is missing"
             )
 
         try:
-            raw_manifest = zf.read("manifest.json").decode("utf-8")
+            raw_manifest = read_zip_member_bounded(
+                zf,
+                file_members["manifest.json"],
+                max_bytes=min(max_entry_bytes, MAX_METADATA_ENTRY_BYTES),
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            ).decode("utf-8")
             manifest: dict[str, Any] = json.loads(raw_manifest)
+        except ValueError:
+            raise
         except Exception as exc:
             raise ValueError(
                 f"Corrupted backup archive '{archive.name}': failed parsing manifest.json"
             ) from exc
 
         # Check required fields
-        if "schema_version" not in manifest or "sha256_checksums" not in manifest:
+        if (
+            not isinstance(manifest, dict)
+            or "schema_version" not in manifest
+            or "sha256_checksums" not in manifest
+        ):
             raise ValueError(
                 f"Corrupted backup manifest in '{archive.name}': missing required fields"
             )
@@ -323,22 +620,40 @@ def verify_backup_archive(archive_path: Path | str) -> dict[str, Any]:
                 f"(supported versions: {sorted(SUPPORTED_SCHEMA_VERSIONS)})"
             )
 
-        checksums: dict[str, str] = manifest["sha256_checksums"]
+        checksums = manifest["sha256_checksums"]
+        if not isinstance(checksums, dict):
+            raise ValueError(
+                f"Corrupted backup manifest in '{archive.name}': sha256_checksums must be an object"
+            )
 
-        # Verify all entries against checksums and guard against path traversal
-        for arcname, expected_hash in checksums.items():
-            if ".." in arcname or arcname.startswith(("/", "\\")) or ":" in arcname:
+        # Every non-manifest file in the archive must be authenticated by sha256_checksums
+        for arcname in file_members:
+            if arcname != "manifest.json" and arcname not in checksums:
                 raise ValueError(
-                    f"Path traversal detected in archive entry: '{arcname}'"
+                    f"Backup integrity verification failed: unverified extra entry '{arcname}' "
+                    f"in '{archive.name}'"
                 )
 
-            if arcname not in names:
+        # Verify all expected checksum entries via streaming 64 KiB hashing
+        total_bytes_counter = [0]
+        staging_probe = archive.parent
+        for arcname, expected_hash in checksums.items():
+            safe_resolve_relative(staging_probe, arcname)
+
+            if arcname not in file_members:
                 raise ValueError(
                     f"Corrupted backup archive '{archive.name}': expected file '{arcname}' missing"
                 )
 
-            actual_data = zf.read(arcname)
-            actual_hash = hashlib.sha256(actual_data).hexdigest()
+            actual_hash = stream_hash_zip_member(
+                zf,
+                file_members[arcname],
+                total_bytes_counter=total_bytes_counter,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
             if actual_hash != expected_hash:
                 raise ValueError(
                     f"Backup integrity verification failed: checksum mismatch for '{arcname}' in '{archive.name}' "
@@ -348,43 +663,66 @@ def verify_backup_archive(archive_path: Path | str) -> dict[str, Any]:
     return manifest
 
 
-def restore_backup(
-    archive_path: Path | str,
-    data_dir: Path | str | None = None,
-    create_safety_snapshot: bool = True,
-    engine_to_dispose: Any | None = None,
-) -> Path:
-    """Restore workspace from a verified backup archive.
-
-    1. Validates manifest.json, schema compatibility, and file checksums before
-       touching any live data.
-    2. Pauses LocalJobManager, closes active vector store and database handles.
-    3. Creates an automatic pre-restore safety snapshot of live data.
-    4. Extracts the backup atomically into live workspace directories.
-    5. Runs database initialization / migrations and reinitializes ApplicationContext.
-    """
-    archive = Path(archive_path).expanduser().resolve()
-    target_data_dir = Path(data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+def _apply_restore_from_archive(
+    archive: Path,
+    target_data_dir: Path,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> None:
+    """Validate, stage, and atomically swap restored workspace files into *target_data_dir*."""
     paths = LocalDataPaths(target_data_dir)
+    staging_dir = target_data_dir / f".restore_staging_{uuid.uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Validation & tamper detection
-    manifest = verify_backup_archive(archive)
-    logger.info(
-        "Verified backup archive '%s' (created: %s, schema: %s)",
-        archive.name,
-        manifest.get("created_at"),
-        manifest.get("schema_version"),
-    )
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            safe_extract_zip(
+                zf,
+                staging_dir,
+                exclude={"manifest.json"},
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
 
-    # 2. Release active handles before touching files
-    _close_active_handles()
-    if engine_to_dispose is not None:
-        try:
-            engine_to_dispose.dispose()
-        except Exception:
-            pass
+        staging_db = staging_dir / "database" / "quantiva.db"
+        if staging_db.is_file():
+            with sqlite3.connect(str(staging_db), timeout=5.0) as conn:
+                conn.execute("SELECT 1;").fetchone()
+            paths.database_dir.mkdir(parents=True, exist_ok=True)
+            _restore_sqlite_database(staging_db, paths.database_file)
 
-    # 3. Automatic pre-restore safety snapshot
+        staging_cache = staging_dir / "database" / "cache.db"
+        if staging_cache.is_file():
+            with sqlite3.connect(str(staging_cache), timeout=5.0) as conn:
+                conn.execute("SELECT 1;").fetchone()
+            paths.database_dir.mkdir(parents=True, exist_ok=True)
+            _restore_sqlite_database(staging_cache, paths.database_dir / "cache.db")
+
+        staging_docs = staging_dir / "documents"
+        if staging_docs.is_dir():
+            atomic_replace_directory(staging_docs, target_data_dir / "documents")
+
+        staging_vectors = staging_dir / "vector_store"
+        if staging_vectors.is_dir():
+            atomic_replace_directory(staging_vectors, paths.vector_store)
+
+        staging_models = staging_dir / "models"
+        if staging_models.is_dir():
+            atomic_replace_directory(staging_models, target_data_dir / "models")
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _create_safety_snapshot_if_requested(
+    target_data_dir: Path,
+    create_safety_snapshot: bool,
+) -> None:
+    paths = LocalDataPaths(target_data_dir)
     if create_safety_snapshot and paths.database_file.is_file():
         try:
             safety_dir = paths.backups / "safety_snapshots"
@@ -399,57 +737,131 @@ def restore_backup(
         except Exception as exc:
             logger.warning("Could not create pre-restore safety snapshot: %s", exc)
 
-    # 4. Atomic extraction via staging directory
-    staging_dir = target_data_dir / f".restore_staging_{uuid.uuid4().hex}"
-    staging_dir.mkdir(parents=True, exist_ok=True)
 
+async def create_backup_async(
+    include_models: bool = False,
+    data_dir: Path | str | None = None,
+    destination_dir: Path | str | None = None,
+    prefix: str = "quantiva_backup_",
+) -> Path:
+    """Async wrapper cleanly pausing job workers while taking a consistent backup snapshot."""
+    mgr, was_started, _worker_loop = await _pause_local_job_manager_async()
     try:
-        with zipfile.ZipFile(archive, "r") as zf:
-            for member in zf.infolist():
-                if member.filename == "manifest.json":
-                    continue
-                if ".." in member.filename or member.filename.startswith(("/", "\\")):
-                    raise ValueError(f"Path traversal detected in archive: {member.filename}")
-                zf.extract(member, path=staging_dir)
-
-        # Restore database atomically via sqlite3.Connection.backup()
-        staging_db = staging_dir / "database" / "quantiva.db"
-        if staging_db.is_file():
-            paths.database_dir.mkdir(parents=True, exist_ok=True)
-            _restore_sqlite_database(staging_db, paths.database_file)
-
-        staging_cache = staging_dir / "database" / "cache.db"
-        if staging_cache.is_file():
-            _restore_sqlite_database(staging_cache, paths.database_dir / "cache.db")
-
-        # Restore documents/
-        staging_docs = staging_dir / "documents"
-        live_docs = target_data_dir / "documents"
-        if staging_docs.is_dir():
-            if live_docs.exists():
-                shutil.rmtree(live_docs, ignore_errors=True)
-            shutil.copytree(staging_docs, live_docs)
-
-        # Restore vector_store/
-        staging_vectors = staging_dir / "vector_store"
-        if staging_vectors.is_dir():
-            if paths.vector_store.exists():
-                shutil.rmtree(paths.vector_store, ignore_errors=True)
-            shutil.copytree(staging_vectors, paths.vector_store)
-
-        # Restore models/ if present in backup
-        staging_models = staging_dir / "models"
-        live_models = target_data_dir / "models"
-        if staging_models.is_dir():
-            if live_models.exists():
-                shutil.rmtree(live_models, ignore_errors=True)
-            shutil.copytree(staging_models, live_models)
-
+        return await asyncio.to_thread(
+            create_backup,
+            include_models=include_models,
+            data_dir=data_dir,
+            destination_dir=destination_dir,
+            prefix=prefix,
+        )
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        if was_started and mgr is not None:
+            await mgr.start()
 
-    # 5. Schema migration & reinitialization
-    _reinitialize_system()
+
+def restore_backup(
+    archive_path: Path | str,
+    data_dir: Path | str | None = None,
+    create_safety_snapshot: bool = True,
+    engine_to_dispose: Any | None = None,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> Path:
+    """Restore workspace from a verified backup archive."""
+    archive = Path(archive_path).expanduser().resolve()
+    target_data_dir = Path(data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+
+    manifest = verify_backup_archive(
+        archive,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+        ratio_check_min_bytes=ratio_check_min_bytes,
+    )
+    logger.info(
+        "Verified backup archive '%s' (created: %s, schema: %s)",
+        archive.name,
+        manifest.get("created_at"),
+        manifest.get("schema_version"),
+    )
+
+    state = _close_active_handles()
+    if engine_to_dispose is not None:
+        try:
+            engine_to_dispose.dispose()
+        except Exception:
+            pass
+
+    _create_safety_snapshot_if_requested(target_data_dir, create_safety_snapshot)
+    _apply_restore_from_archive(
+        archive,
+        target_data_dir,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+        ratio_check_min_bytes=ratio_check_min_bytes,
+    )
+    _reinitialize_system(target_data_dir, state)
+
+    logger.info("Successfully restored workspace from '%s'", archive.name)
+    return archive
+
+
+async def restore_backup_async(
+    archive_path: Path | str,
+    data_dir: Path | str | None = None,
+    create_safety_snapshot: bool = True,
+    engine_to_dispose: Any | None = None,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> Path:
+    """Async workspace restoration ensuring job workers await shutdown before file swaps."""
+    archive = Path(archive_path).expanduser().resolve()
+    target_data_dir = Path(data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+
+    manifest = await asyncio.to_thread(
+        verify_backup_archive,
+        archive,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+        ratio_check_min_bytes=ratio_check_min_bytes,
+    )
+    logger.info(
+        "Verified backup archive '%s' (created: %s, schema: %s)",
+        archive.name,
+        manifest.get("created_at"),
+        manifest.get("schema_version"),
+    )
+
+    state = await _close_active_handles_async()
+    if engine_to_dispose is not None:
+        try:
+            engine_to_dispose.dispose()
+        except Exception:
+            pass
+
+    await asyncio.to_thread(
+        _create_safety_snapshot_if_requested,
+        target_data_dir,
+        create_safety_snapshot,
+    )
+    await asyncio.to_thread(
+        _apply_restore_from_archive,
+        archive,
+        target_data_dir,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+        ratio_check_min_bytes=ratio_check_min_bytes,
+    )
+    await _reinitialize_system_async(target_data_dir, state)
 
     logger.info("Successfully restored workspace from '%s'", archive.name)
     return archive
@@ -457,31 +869,11 @@ def restore_backup(
 
 # ── 3. Storage Location Migration ─────────────────────────────────────────────
 
-def migrate_data_directory(
-    new_path: Path | str,
-    current_data_dir: Path | str | None = None,
-    bootstrap_path: Path | str | None = None,
-    verify_space: bool = True,
-) -> Path:
-    """Migrate Quantiva workspace to a new storage location.
-
-    1. Checks available disk space on the target filesystem with safety margin.
-    2. Closes active file and engine handles.
-    3. Copies database (using sqlite3.Connection.backup()), documents, and vector store.
-    4. Updates bootstrap.json atomically so next startup boots from the new path.
-    5. Verifies read and write permissions on the new directory.
-
-    Returns the new data directory Path.
-    """
-    new_dir = Path(new_path).expanduser().resolve()
-    current_dir = Path(current_data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
-
-    if new_dir == current_dir:
-        return current_dir
-
-    current_paths = LocalDataPaths(current_dir)
-
-    # 1. Verify free disk space on target drive
+def _validate_migration_disk_space(
+    current_dir: Path,
+    new_dir: Path,
+    verify_space: bool,
+) -> None:
     total_bytes = 0
     if current_dir.is_dir():
         for p in current_dir.rglob("*"):
@@ -491,49 +883,47 @@ def migrate_data_directory(
                 except OSError:
                     pass
 
-    if verify_space:
-        probe = new_dir
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
-        try:
-            free_space = shutil.disk_usage(str(probe)).free
-            required_space = int(total_bytes * 1.1)  # 10% safety buffer
-            if free_space < required_space:
-                raise OSError(
-                    f"Insufficient free disk space on '{new_dir}': "
-                    f"required {required_space} bytes, available {free_space} bytes"
-                )
-        except (AttributeError, OSError) as exc:
-            if isinstance(exc, OSError) and "Insufficient" in str(exc):
-                raise
-            logger.debug("Disk usage check skipped: %s", exc)
+    if not verify_space:
+        return
 
-    # 2. Release active handles
-    _close_active_handles()
+    probe = new_dir
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_space = shutil.disk_usage(str(probe)).free
+        required_space = int(total_bytes * 1.1)
+        if free_space < required_space:
+            raise OSError(
+                f"Insufficient free disk space on '{new_dir}': "
+                f"required {required_space} bytes, available {free_space} bytes"
+            )
+    except (AttributeError, OSError) as exc:
+        if isinstance(exc, OSError) and "Insufficient" in str(exc):
+            raise
+        logger.debug("Disk usage check skipped: %s", exc)
 
-    # 3. Create destination directory structure
+
+def _execute_directory_migration_copy(
+    current_dir: Path,
+    new_dir: Path,
+    bootstrap_path: Path | str | None,
+) -> None:
+    current_paths = LocalDataPaths(current_dir)
     new_paths = ensure_data_directories(new_dir)
 
-    # 4. Copy database cleanly using sqlite3.backup()
     if current_paths.database_file.is_file():
         _backup_sqlite_database(current_paths.database_file, new_paths.database_file)
 
-    if (current_paths.database_dir / "cache.db").is_file():
-        shutil.copy2(
-            current_paths.database_dir / "cache.db",
-            new_paths.database_dir / "cache.db",
-        )
+    current_cache = current_paths.database_dir / "cache.db"
+    if current_cache.is_file():
+        _backup_sqlite_database(current_cache, new_paths.database_dir / "cache.db")
 
-    # 5. Copy data directories
-    for sub in ["documents", "vector_store", "models", "backups"]:
+    for sub in ("documents", "vector_store", "models", "backups"):
         src_sub = current_dir / sub
         dst_sub = new_dir / sub
         if src_sub.is_dir():
-            if dst_sub.exists():
-                shutil.rmtree(dst_sub, ignore_errors=True)
-            shutil.copytree(src_sub, dst_sub)
+            atomic_replace_directory(src_sub, dst_sub)
 
-    # 6. Verify read and write permissions on new directory
     probe_file = new_dir / f".quantiva_probe_{uuid.uuid4().hex}"
     try:
         probe_file.write_text("ok", encoding="utf-8")
@@ -542,12 +932,10 @@ def migrate_data_directory(
     except Exception as exc:
         raise OSError(f"Read/write verification failed on target directory '{new_dir}'") from exc
 
-    # Verify database readability
     if new_paths.database_file.is_file():
         with sqlite3.connect(str(new_paths.database_file), timeout=5.0) as conn:
             conn.execute("SELECT 1;").fetchone()
 
-    # 7. Update bootstrap.json atomically
     boot_file = Path(bootstrap_path or bootstrap_config_path()).expanduser().resolve()
     boot_file.parent.mkdir(parents=True, exist_ok=True)
     temp_boot = boot_file.parent / f".tmp_{uuid.uuid4().hex}.json"
@@ -557,13 +945,51 @@ def migrate_data_directory(
     )
     os.replace(temp_boot, boot_file)
 
-    # 8. Update runtime configuration and re-spin context
     try:
         object.__setattr__(settings, "QUANTIVA_DATA_DIR", new_dir)
     except Exception:
         pass
 
-    _reinitialize_system()
+
+def migrate_data_directory(
+    new_path: Path | str,
+    current_data_dir: Path | str | None = None,
+    bootstrap_path: Path | str | None = None,
+    verify_space: bool = True,
+) -> Path:
+    """Migrate Quantiva workspace to a new storage location."""
+    new_dir = Path(new_path).expanduser().resolve()
+    current_dir = Path(current_data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+
+    if new_dir == current_dir:
+        return current_dir
+
+    _validate_migration_disk_space(current_dir, new_dir, verify_space)
+    state = _close_active_handles()
+    _execute_directory_migration_copy(current_dir, new_dir, bootstrap_path)
+    _reinitialize_system(new_dir, state)
+
+    logger.info("Successfully migrated data directory from '%s' to '%s'", current_dir, new_dir)
+    return new_dir
+
+
+async def migrate_data_directory_async(
+    new_path: Path | str,
+    current_data_dir: Path | str | None = None,
+    bootstrap_path: Path | str | None = None,
+    verify_space: bool = True,
+) -> Path:
+    """Async workspace migration awaiting LocalJobManager shutdown before copying files."""
+    new_dir = Path(new_path).expanduser().resolve()
+    current_dir = Path(current_data_dir or settings.QUANTIVA_DATA_DIR).expanduser().resolve()
+
+    if new_dir == current_dir:
+        return current_dir
+
+    await asyncio.to_thread(_validate_migration_disk_space, current_dir, new_dir, verify_space)
+    state = await _close_active_handles_async()
+    await asyncio.to_thread(_execute_directory_migration_copy, current_dir, new_dir, bootstrap_path)
+    await _reinitialize_system_async(new_dir, state)
 
     logger.info("Successfully migrated data directory from '%s' to '%s'", current_dir, new_dir)
     return new_dir
@@ -573,7 +999,10 @@ __all__ = [
     "CURRENT_SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSIONS",
     "create_backup",
+    "create_backup_async",
     "migrate_data_directory",
+    "migrate_data_directory_async",
     "restore_backup",
+    "restore_backup_async",
     "verify_backup_archive",
 ]

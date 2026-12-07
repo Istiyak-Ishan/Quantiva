@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import stat
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
@@ -687,3 +688,142 @@ async def test_import_rejects_missing_or_tampered_archives(kb_archive_env, tmp_p
     # 4f. Exporting an unknown Knowledge Base fails loudly.
     with pytest.raises(KBArchiveError, match="not found"):
         export_knowledge_base("00000000-0000-0000-0000-000000000000", service=service)
+
+
+@pytest.mark.asyncio
+async def test_export_scrubs_private_base_url_by_default(kb_archive_env):
+    """SEC-14: Portable .qkb exports must omit private embedding base_url unless explicitly opted in."""
+    service, factory, *_ = kb_archive_env
+
+    private_url = "https://vllm-internal.corp.local:8443/v1"
+    with factory() as session:
+        custom_cfg = EmbeddingConfiguration(
+            id="emb-private-vllm",
+            name="Private Intranet vLLM",
+            provider_type="openai_compatible",
+            model_name="bge-large-en-v1.5",
+            base_url=private_url,
+            dimensions=DIMENSIONS,
+            is_default=False,
+        )
+        session.add(custom_cfg)
+        session.commit()
+
+    kb = await service.create_knowledge_base(
+        name="Private Endpoint KB",
+        embedding_config_id="emb-private-vllm",
+    )
+
+    # Default export omits private base_url
+    scrubbed_archive = export_knowledge_base(kb.id, service=service)
+    with zipfile.ZipFile(scrubbed_archive, "r") as zf:
+        raw_meta = zf.read("kb_metadata.json").decode("utf-8")
+        meta = json.loads(raw_meta)
+    assert private_url not in raw_meta
+    assert "base_url" not in meta["embedding_configuration"]
+
+    # Explicit opt-in preserves base_url
+    opted_in_archive = export_knowledge_base(
+        kb.id,
+        service=service,
+        include_private_endpoints=True,
+    )
+    with zipfile.ZipFile(opted_in_archive, "r") as zf:
+        meta_opt = json.loads(zf.read("kb_metadata.json").decode("utf-8"))
+    assert meta_opt["embedding_configuration"]["base_url"] == private_url
+
+
+@pytest.mark.asyncio
+async def test_import_hardening_rejects_drive_symlink_nul_extra_and_zip_bomb(
+    kb_archive_env,
+    tmp_path: Path,
+):
+    """SEC-05: .qkb import rejects drive paths, symlinks, NUL bytes, unverified files, and zip bombs."""
+    service, factory, *_ = kb_archive_env
+
+    source = await service.create_knowledge_base(
+        name="Hardened Source",
+        embedding_config_id="emb-config-384",
+    )
+    await _upload_and_seed(
+        service,
+        factory,
+        source.id,
+        [
+            (
+                b"valid payload",
+                "note.txt",
+                [("c-hard-0", "Hardened import validation text.", make_vector(5))],
+            )
+        ],
+    )
+    baseline = export_knowledge_base(source.id, service=service)
+    with zipfile.ZipFile(baseline, "r") as zf:
+        valid_entries = {name: zf.read(name) for name in zf.namelist()}
+
+    # 1. Windows drive prefix
+    drive_zip = tmp_path / "drive_prefix.qkb.zip"
+    with zipfile.ZipFile(drive_zip, "w") as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        zf.writestr("C:\\evil.txt", b"escape")
+    with pytest.raises(KBArchiveValidationError, match="Unsafe archive member"):
+        await import_knowledge_base_async(drive_zip, service=service)
+
+    # 2. NUL byte in entry name (crafted ZipInfo / direct member check)
+    from app.storage.zip_security import ZipSecurityError, validate_archive_member_info
+
+    nul_info = zipfile.ZipInfo("original_files/bad.txt")
+    nul_info.filename = "original_files/bad\x00name.txt"
+    with pytest.raises(ZipSecurityError, match="NUL byte"):
+        validate_archive_member_info(nul_info)
+
+    # 3. POSIX symlink bit in external_attr
+    symlink_zip = tmp_path / "symlink.qkb.zip"
+    with zipfile.ZipFile(symlink_zip, "w") as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        sym_info = zipfile.ZipInfo("original_files/link.txt")
+        sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(sym_info, b"/etc/passwd")
+    with pytest.raises(KBArchiveValidationError, match="Unsafe archive member"):
+        await import_knowledge_base_async(symlink_zip, service=service)
+
+    # 4. Extra unverified member missing from kb_metadata.json checksums
+    extra_zip = tmp_path / "extra_unverified.qkb.zip"
+    with zipfile.ZipFile(extra_zip, "w") as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        zf.writestr("original_files/sneaky_unverified.txt", b"not in checksums")
+    with pytest.raises(KBArchiveValidationError, match="unverified member"):
+        await import_knowledge_base_async(extra_zip, service=service)
+
+    # 5. Zip bomb: entry exceeding per-entry cap and excessive compression ratio
+    bomb_zip = tmp_path / "bomb.qkb.zip"
+    payload = b"A" * (128 * 1024)
+    digest = hashlib.sha256(payload).hexdigest()
+    bombed_entries = dict(valid_entries)
+    bombed_entries["original_files/big.bin"] = payload
+    meta = json.loads(valid_entries["kb_metadata.json"].decode("utf-8"))
+    meta["checksums"]["original_files/big.bin"] = digest
+    bombed_entries["kb_metadata.json"] = json.dumps(meta).encode("utf-8")
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, raw in bombed_entries.items():
+            zf.writestr(name, raw)
+
+    with pytest.raises(KBArchiveValidationError, match="Unsafe archive member"):
+        await import_knowledge_base_async(
+            bomb_zip,
+            service=service,
+            max_entry_bytes=32 * 1024,
+        )
+    with pytest.raises(KBArchiveValidationError, match="Unsafe archive member"):
+        await import_knowledge_base_async(
+            bomb_zip,
+            service=service,
+            max_compression_ratio=5.0,
+            ratio_check_min_bytes=16 * 1024,
+        )
+
+    # Ensure zero partial KBs created by rejected imports
+    assert len(service.list_knowledge_bases()) == 1

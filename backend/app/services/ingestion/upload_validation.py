@@ -9,6 +9,10 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import HTTPException, UploadFile
 
 from app.config import settings
+from app.ingestion.extractor import validate_office_zip_archive
+from app.ingestion.types import DocumentValidationError
+
+UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024
 
 TYPES = {
     ".pdf": "application/pdf",
@@ -44,19 +48,35 @@ def _clamav_scan(data: bytes) -> None:
         raise HTTPException(status_code=503, detail="Malware scanner returned an invalid response")
 
 
+async def read_bounded_upload_bytes(
+    file: UploadFile,
+    *,
+    max_bytes: int | None = None,
+    chunk_bytes: int = UPLOAD_STREAM_CHUNK_BYTES,
+    allow_empty: bool = False,
+) -> bytes:
+    """Read an UploadFile in bounded 64 KiB chunks, failing with HTTP 413 as soon as exceeded."""
+    limit = int(settings.MAX_UPLOAD_BYTES if max_bytes is None else max_bytes)
+    data = bytearray()
+    while block := await file.read(chunk_bytes):
+        if len(data) + len(block) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Document exceeds the server upload limit of {limit} bytes",
+            )
+        data.extend(block)
+    if not data and not allow_empty:
+        raise HTTPException(status_code=400, detail="Empty documents are not supported")
+    return bytes(data)
+
+
 async def read_validated_upload(file: UploadFile) -> tuple[bytes, str, str]:
     filename = (file.filename or "").replace("\\", "/").split("/")[-1]
     suffix = PurePath(filename).suffix.lower()
     mime = TYPES.get(suffix)
     if not mime or mime != file.content_type:
         raise HTTPException(status_code=400, detail="Filename and supported content type must match")
-    data = bytearray()
-    while block := await file.read(64 * 1024):
-        if len(data) + len(block) > settings.MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Document exceeds the server upload limit")
-        data.extend(block)
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty documents are not supported")
+    data = await read_bounded_upload_bytes(file)
     if suffix == ".pdf" and not data.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF signature")
     if suffix in {".csv", ".txt", ".md", ".markdown"}:
@@ -69,15 +89,13 @@ async def read_validated_upload(file: UploadFile) -> tuple[bytes, str, str]:
     if suffix in {".xlsx", ".docx"}:
         try:
             with ZipFile(BytesIO(data)) as archive:
-                entries = archive.infolist()
                 expected = "word/document.xml" if suffix == ".docx" else "xl/workbook.xml"
-                if "[Content_Types].xml" not in archive.namelist() or expected not in archive.namelist():
-                    raise ValueError("Wrong Office format")
-                if len(entries) > 10000 or sum(i.file_size for i in entries) > settings.MAX_UPLOAD_BYTES * 8:
-                    raise ValueError("Expanded archive too large")
-                if any(i.flag_bits & 1 for i in entries):
-                    raise ValueError("Encrypted archive")
-        except (BadZipFile, ValueError):
+                validate_office_zip_archive(
+                    archive,
+                    max_uncompressed_bytes=settings.MAX_UPLOAD_BYTES * 8,
+                    expected_member=expected,
+                )
+        except (BadZipFile, DocumentValidationError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid or oversized Office document archive")
-    await asyncio.to_thread(_clamav_scan, bytes(data))
-    return bytes(data), filename, mime
+    await asyncio.to_thread(_clamav_scan, data)
+    return data, filename, mime

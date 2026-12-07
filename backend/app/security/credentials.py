@@ -30,7 +30,12 @@ logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "QuantivaDesktop"
 _FALLBACK_FILENAME = ".creds_store.enc"
+_INDEX_FILENAME = ".creds_index.json"
 _KEY_LABEL = "_fernet_key"
+
+
+class CredentialStorageError(RuntimeError):
+    """Raised when protected credential storage cannot decrypt or persist keys."""
 
 
 # ── Machine-bound entropy helpers ─────────────────────────────────────────────
@@ -105,19 +110,30 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     return plain
 
 
-def _derive_fallback_key() -> bytes:
-    """Derive a 32-byte Fernet-compatible key from machine-bound entropy."""
-    seed = (_machine_guid() + platform.node()).encode("utf-8")
-    return base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write *data* atomically to *target* with 0600 permissions."""
+    import uuid
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".tmp_{uuid.uuid4().hex}"
+    try:
+        tmp.write_bytes(data)
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _load_or_create_fernet_key(store_path: Path) -> bytes:
-    """Load the persisted Fernet key, creating and machine-binding it if absent.
+    """Load the persisted Fernet key, or create and machine-bind it when absent.
 
-    On Windows: the random seed is wrapped with DPAPI so only the same user on
-    the same machine can decrypt it.
-    On other platforms: the key is derived from machine-bound constants (best-
-    effort protection; suitable for CI / sandboxed environments).
+    Existing ``.creds_key.bin`` files are NEVER overwritten if DPAPI decryption or
+    format verification fails; a typed :class:`CredentialStorageError` is raised
+    instead so saved API keys cannot be silently destroyed by transient faults.
     """
     from cryptography.fernet import Fernet
 
@@ -127,32 +143,51 @@ def _load_or_create_fernet_key(store_path: Path) -> bytes:
         if os.name == "nt":
             try:
                 seed = _dpapi_unprotect(raw)
-                return base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
-            except Exception:
-                pass
-        else:
-            # Non-Windows: raw is the base64-encoded key itself
-            if len(raw) == 44:  # Fernet key is 44 URL-safe base64 chars
-                return raw
+            except Exception as exc:
+                logger.error("Windows DPAPI decryption failed for '%s': %s", key_file, exc)
+                raise CredentialStorageError(
+                    "Failed to decrypt .creds_key.bin via Windows DPAPI; "
+                    "refusing to overwrite existing credential key material"
+                ) from exc
+            if not seed:
+                raise CredentialStorageError(
+                    "Decrypted .creds_key.bin seed is empty; "
+                    "refusing to overwrite existing credential key material"
+                )
+            return base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
 
-    # Create a new key
-    seed = os.urandom(32)
+        # Non-Windows: raw is the 44-byte URL-safe base64 Fernet key itself.
+        if len(raw) != 44:
+            raise CredentialStorageError(
+                "Existing .creds_key.bin is invalid or corrupted; "
+                "refusing to overwrite existing credential key material"
+            )
+        return raw
+
+    # Create a new key atomically only when .creds_key.bin does not already exist.
     if os.name == "nt":
+        seed = os.urandom(32)
         try:
             protected = _dpapi_protect(seed)
-            key_file.write_bytes(protected)
-            key_file.chmod(0o600)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Windows DPAPI encryption failed creating '%s': %s", key_file, exc)
+            raise CredentialStorageError(
+                "Failed to protect new .creds_key.bin via Windows DPAPI"
+            ) from exc
+        if key_file.exists():
+            raise CredentialStorageError(
+                "Credential key file appeared concurrently; refusing to overwrite .creds_key.bin"
+            )
+        _atomic_write_bytes(key_file, protected)
         return base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
-    else:
-        new_key = Fernet.generate_key()
-        key_file.write_bytes(new_key)
-        try:
-            key_file.chmod(0o600)
-        except Exception:
-            pass
-        return new_key
+
+    new_key = Fernet.generate_key()
+    if key_file.exists():
+        raise CredentialStorageError(
+            "Credential key file appeared concurrently; refusing to overwrite .creds_key.bin"
+        )
+    _atomic_write_bytes(key_file, new_key)
+    return new_key
 
 
 # ── CredentialManager ─────────────────────────────────────────────────────────
@@ -189,6 +224,10 @@ class CredentialManager:
 
         fb_root.mkdir(parents=True, exist_ok=True)
         self._store_path = fb_root / _FALLBACK_FILENAME
+        self._index_path = fb_root / _INDEX_FILENAME
+        self._use_sqlite_index = fallback_dir is None or (
+            fb_root.parent / "database" / "quantiva.db"
+        ).is_file()
 
     # ── keyring probe ─────────────────────────────────────────────────────────
 
@@ -228,6 +267,8 @@ class CredentialManager:
             encrypted = self._store_path.read_bytes()
             plaintext = self._fernet().decrypt(encrypted)
             return json.loads(plaintext.decode("utf-8"))
+        except CredentialStorageError:
+            raise
         except Exception as exc:
             logger.warning("Could not load credential store: %s", exc)
             return {}
@@ -235,16 +276,63 @@ class CredentialManager:
     def _save_store(self, data: dict[str, str]) -> None:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         encrypted = self._fernet().encrypt(payload)
-        # Atomic write
-        import uuid
-        tmp = self._store_path.parent / f".tmp_{uuid.uuid4().hex}"
-        tmp.write_bytes(encrypted)
+        _atomic_write_bytes(self._store_path, encrypted)
+
+    def _load_tracked_index(self) -> set[str]:
+        if not self._index_path.is_file():
+            return set()
         try:
-            tmp.chmod(0o600)
-        except Exception:
-            pass
-        import os as _os
-        _os.replace(tmp, self._store_path)
+            payload = json.loads(self._index_path.read_text(encoding="utf-8"))
+            ids = payload.get("config_ids") if isinstance(payload, dict) else None
+            if isinstance(ids, list):
+                return {str(item) for item in ids if item}
+        except Exception as exc:
+            logger.debug("Could not read credential index '%s': %s", self._index_path, exc)
+        return set()
+
+    def _update_tracked_index(self, config_id: str, present: bool) -> None:
+        tracked = self._load_tracked_index()
+        if present:
+            if config_id in tracked and self._index_path.is_file():
+                return
+            tracked.add(config_id)
+        else:
+            if config_id not in tracked:
+                return
+            tracked.discard(config_id)
+        payload = json.dumps({"config_ids": sorted(tracked)}, ensure_ascii=False).encode("utf-8")
+        _atomic_write_bytes(self._index_path, payload)
+
+    def _load_sqlite_credential_ids(self) -> set[str]:
+        if not self._use_sqlite_index:
+            return set()
+        try:
+            from sqlalchemy import select
+            from app.storage.database import SessionLocal
+            from app.storage.models import (
+                EmbeddingConfiguration,
+                ModelConfiguration,
+                RetrievalConfiguration,
+            )
+
+            ids: set[str] = set()
+            with SessionLocal() as session:
+                for col, flag in (
+                    (ModelConfiguration.credential_key_id, ModelConfiguration.has_api_key),
+                    (EmbeddingConfiguration.credential_key_id, EmbeddingConfiguration.has_api_key),
+                    (
+                        RetrievalConfiguration.reranker_credential_key_id,
+                        RetrievalConfiguration.reranker_has_api_key,
+                    ),
+                ):
+                    rows = session.scalars(
+                        select(col).where(flag.is_(True), col.is_not(None))
+                    ).all()
+                    ids.update(str(row) for row in rows if row)
+            return ids
+        except Exception as exc:
+            logger.debug("SQLite credential metadata lookup unavailable: %s", exc)
+            return set()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -259,10 +347,12 @@ class CredentialManager:
             if self._use_keyring():
                 import keyring
                 keyring.set_password(self._service, config_id, api_key)
+                self._update_tracked_index(config_id, True)
             else:
                 store = self._load_store()
                 store[config_id] = api_key
                 self._save_store(store)
+                self._update_tracked_index(config_id, True)
 
     def get_api_key(self, config_id: str) -> str | None:
         """Retrieve the stored key for *config_id*, or ``None`` if absent.
@@ -289,8 +379,10 @@ class CredentialManager:
                 import keyring.errors
                 try:
                     keyring.delete_password(self._service, config_id)
+                    self._update_tracked_index(config_id, False)
                     return True
                 except keyring.errors.PasswordDeleteError:
+                    self._update_tracked_index(config_id, False)
                     return False
             else:
                 store = self._load_store()
@@ -298,6 +390,7 @@ class CredentialManager:
                     return False
                 del store[config_id]
                 self._save_store(store)
+                self._update_tracked_index(config_id, False)
                 return True
 
     def has_api_key(self, config_id: str) -> bool:
@@ -305,17 +398,18 @@ class CredentialManager:
         return self.get_api_key(config_id) is not None
 
     def list_config_ids(self) -> list[str]:
-        """Return all config IDs that have stored credentials.
+        """Return all tracked config IDs that have stored credentials.
 
-        Note: when using the Windows keyring backend, only IDs stored through
-        this service name are enumerable; this falls back to the encrypted
-        store index.
+        Combines the non-secret tracked credential index, SQLite model/embedding/
+        reranker metadata (when bound to an initialized workspace DB), and the
+        encrypted fallback store keys so keyring enumeration works cleanly even
+        on backends like Windows Credential Manager that lack native listing.
         """
         with self._lock:
+            ids = self._load_tracked_index() | self._load_sqlite_credential_ids()
             if not self._use_keyring():
-                return list(self._load_store().keys())
-            # Keyring does not expose enumeration; return empty for safety
-            return []
+                ids |= set(self._load_store().keys())
+            return sorted(ids)
 
     @staticmethod
     def mask_api_key(api_key: str | None, visible_prefix: int = 4, visible_suffix: int = 4) -> str:
@@ -364,6 +458,7 @@ def reset_credential_manager() -> None:
 
 __all__ = [
     "CredentialManager",
+    "CredentialStorageError",
     "SERVICE_NAME",
     "get_credential_manager",
     "mask_api_key",

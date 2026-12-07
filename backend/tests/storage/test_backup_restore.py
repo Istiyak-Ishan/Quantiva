@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import zipfile
@@ -445,3 +446,223 @@ def test_migrate_data_directory_insufficient_space(workspace_env, monkeypatch, t
             current_data_dir=src_dir,
             verify_space=True,
         )
+
+
+def test_backup_hardening_rejects_extra_symlink_drive_nul_and_zip_bomb(
+    workspace_env,
+    tmp_path: Path,
+):
+    """SEC-05: Verify and restore reject unverified extra files, symlinks, drive letters, NUL bytes, and bombs."""
+    data_dir = workspace_env["root"]
+    docs_dir = data_dir / "documents" / "live_kb"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    live_sentinel = docs_dir / "keep_me.txt"
+    live_sentinel.write_bytes(b"live data must stay intact")
+
+    archive_path = create_backup(include_models=False, data_dir=data_dir)
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        valid_entries = {name: zf.read(name) for name in zf.namelist()}
+
+    # 1. Extra file present in ZIP that is NOT listed in manifest.json sha256_checksums
+    extra_zip = tmp_path / "extra_unverified.zip"
+    with zipfile.ZipFile(extra_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        zf.writestr("documents/unverified_inject.txt", b"tampered extra payload")
+
+    with pytest.raises(ValueError, match="unverified extra entry"):
+        verify_backup_archive(extra_zip)
+    with pytest.raises(ValueError, match="unverified extra entry"):
+        restore_backup(extra_zip, data_dir=data_dir, create_safety_snapshot=False)
+    assert live_sentinel.read_bytes() == b"live data must stay intact"
+
+    # 2. POSIX symlink entry
+    symlink_zip = tmp_path / "symlink_backup.zip"
+    with zipfile.ZipFile(symlink_zip, "w") as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        sym = zipfile.ZipInfo("documents/evil_link")
+        sym.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(sym, b"/etc/passwd")
+
+    with pytest.raises(ValueError, match="Unsafe symlink"):
+        verify_backup_archive(symlink_zip)
+
+    # 3. Windows drive prefix and NUL byte
+    drive_zip = tmp_path / "drive_backup.zip"
+    with zipfile.ZipFile(drive_zip, "w") as zf:
+        for name, raw in valid_entries.items():
+            zf.writestr(name, raw)
+        zf.writestr("D:\\escape.txt", b"drive")
+    with pytest.raises(ValueError, match="Path traversal detected"):
+        verify_backup_archive(drive_zip)
+
+    from app.storage.zip_security import ZipSecurityError, validate_archive_member_info
+
+    nul_info = zipfile.ZipInfo("documents/bad.txt")
+    nul_info.filename = "documents/bad\x00.txt"
+    with pytest.raises(ZipSecurityError, match="NUL byte"):
+        validate_archive_member_info(nul_info)
+
+    # 4. Zip bomb (entry size & compression ratio cap)
+    bomb_zip = tmp_path / "bomb_backup.zip"
+    huge_payload = b"Z" * (128 * 1024)
+    manifest = json.loads(valid_entries["manifest.json"].decode("utf-8"))
+    manifest["sha256_checksums"]["documents/huge.bin"] = hashlib.sha256(huge_payload).hexdigest()
+    bombed = dict(valid_entries)
+    bombed["documents/huge.bin"] = huge_payload
+    bombed["manifest.json"] = json.dumps(manifest).encode("utf-8")
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, raw in bombed.items():
+            zf.writestr(name, raw)
+
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        verify_backup_archive(bomb_zip, max_entry_bytes=32 * 1024)
+    with pytest.raises(ValueError, match="compression ratio"):
+        restore_backup(
+            bomb_zip,
+            data_dir=data_dir,
+            create_safety_snapshot=False,
+            max_compression_ratio=5.0,
+            ratio_check_min_bytes=16 * 1024,
+        )
+    assert live_sentinel.read_bytes() == b"live data must stay intact"
+
+
+@pytest.mark.asyncio
+async def test_migrate_and_restore_async_lifecycle_preserves_cache_and_rebinds_db(
+    tmp_path: Path,
+):
+    """BUG-07: Async migration/restore awaits teardown, preserves cache.db, rebinds DB, and restarts stores."""
+    import app.storage.database as db_module
+    from app.config import settings
+    from app.core.application_context import get_application_context, reset_application_context
+    from app.jobs.manager import LocalJobManager, configure_default_job_manager
+    from app.storage.backup import (
+        create_backup_async,
+        migrate_data_directory_async,
+        restore_backup_async,
+    )
+    from app.storage.database import rebind_database
+    from app.storage.local_cache import LocalCache, get_local_cache, reset_local_cache
+    from app.storage.sparse_store import SQLiteSparseIndex
+    from app.storage.vector_store import LocalVectorStore, VectorStoreManager
+
+    old_dir = tmp_path / "old_data"
+    new_dir = tmp_path / "new_data"
+    boot_file = tmp_path / "bootstrap.json"
+    prev_data_dir = settings.QUANTIVA_DATA_DIR
+
+    ensure_data_directories(old_dir)
+    object.__setattr__(settings, "QUANTIVA_DATA_DIR", old_dir)
+
+    VectorStoreManager().close()
+    reset_application_context()
+    reset_local_cache(clear_persistent=False)
+
+    rebound = rebind_database(old_dir)
+    initialize_database(rebound)
+
+    ctx = get_application_context()
+    ctx.startup()
+    vec_mgr = VectorStoreManager(data_dir=old_dir)
+    vec_mgr.start()
+    ctx.set_vector_client(vec_mgr)
+    sparse = SQLiteSparseIndex(rebound)
+    ctx.set_sparse_index(sparse)
+
+    cache = get_local_cache(data_dir=old_dir, persist_to_sqlite=True)
+    cache.set("preserved_key", {"ok": True})
+
+    with db_module.SessionLocal() as session:
+        session.add(KnowledgeBase(name="Pre Migration KB"))
+        session.commit()
+
+    class DummyHandler:
+        def __init__(self, d: Path, s: SQLiteSparseIndex) -> None:
+            self.data_dir = d
+            self.sparse_store = s
+
+        async def run(self, context):
+            return {}
+
+    mgr = LocalJobManager(
+        db_module.SessionLocal,
+        worker_count=1,
+        vector_store=LocalVectorStore(vec_mgr),
+        sparse_store=sparse,
+    )
+    handler = DummyHandler(old_dir.resolve(), sparse)
+    mgr.register_handler("TEST_JOB", handler)
+    configure_default_job_manager(mgr)
+    await mgr.start()
+
+    try:
+        migrated = await migrate_data_directory_async(
+            new_path=new_dir,
+            current_data_dir=old_dir,
+            bootstrap_path=boot_file,
+            verify_space=False,
+        )
+        assert migrated == new_dir.resolve()
+
+        # 1. Engine & SessionLocal now target new_dir/database/quantiva.db
+        expected_new_db = (new_dir / "database" / "quantiva.db").resolve()
+        assert Path(db_module.engine.url.database).resolve() == expected_new_db
+        with db_module.SessionLocal() as session:
+            session.add(KnowledgeBase(name="Post Migration Row"))
+            session.commit()
+
+        with sqlite3.connect(str(expected_new_db)) as conn:
+            names = {r[0] for r in conn.execute("SELECT name FROM knowledge_bases").fetchall()}
+        assert {"Pre Migration KB", "Post Migration Row"}.issubset(names)
+
+        # Old DB must not receive post-migration writes
+        with sqlite3.connect(str(old_dir / "database" / "quantiva.db")) as conn:
+            old_names = {r[0] for r in conn.execute("SELECT name FROM knowledge_bases").fetchall()}
+        assert "Post Migration Row" not in old_names
+
+        # 2. cache.db persisted rows survived migration intact
+        reloaded_cache = LocalCache(
+            sqlite_path=new_dir / "database" / "cache.db",
+            persist_to_sqlite=True,
+        )
+        assert reloaded_cache.get("preserved_key") == {"ok": True}
+
+        # 3. VectorStoreManager & LocalJobManager restarted pointing at new_dir
+        new_ctx = get_application_context()
+        restarted_vec = new_ctx.get_vector_client()
+        assert restarted_vec is not None
+        assert restarted_vec.is_started is True
+        assert restarted_vec.store_dir == (new_dir / "vector_store").resolve()
+        assert mgr.is_started is True
+        assert handler.data_dir == new_dir.resolve()
+        assert handler.sparse_store.bind is db_module.engine
+
+        # 4. Create backup while VectorStoreManager + LocalJobManager are live, then test async restore
+        backup_zip = await create_backup_async(include_models=False, data_dir=new_dir)
+        with db_module.SessionLocal() as session:
+            session.add(KnowledgeBase(name="Ephemeral Before Restore"))
+            session.commit()
+
+        await restore_backup_async(
+            backup_zip,
+            data_dir=new_dir,
+            create_safety_snapshot=False,
+        )
+        assert mgr.is_started is True
+        assert get_application_context().get_vector_client().is_started is True
+        with db_module.SessionLocal() as session:
+            restored_names = set(session.scalars(select(KnowledgeBase.name)).all())
+        assert "Post Migration Row" in restored_names
+        assert "Ephemeral Before Restore" not in restored_names
+    finally:
+        await mgr.stop(timeout_seconds=2.0)
+        import app.jobs.manager as jm_mod
+
+        jm_mod._default_manager = None
+        VectorStoreManager().close()
+        reset_application_context()
+        reset_local_cache(clear_persistent=False)
+        object.__setattr__(settings, "QUANTIVA_DATA_DIR", prev_data_dir)
+        rebind_database(prev_data_dir)

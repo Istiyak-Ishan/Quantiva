@@ -66,6 +66,21 @@ from app.storage.models import (
 )
 from app.storage.sparse_store import initialize_fts5_schema
 from app.storage.vector_store import collection_name_for_knowledge_base
+from app.storage.zip_security import (
+    ARCHIVE_READ_CHUNK_BYTES,
+    MAX_ARCHIVE_ENTRY_BYTES,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    MAX_ARCHIVE_UPLOAD_BYTES,
+    MAX_COMPRESSION_RATIO,
+    MAX_METADATA_ENTRY_BYTES,
+    RATIO_CHECK_MIN_BYTES,
+    ZipSecurityError,
+    read_zip_member_bounded,
+    safe_extract_zip,
+    safe_resolve_relative,
+    stream_hash_zip_member,
+    validate_zip_members,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,15 +187,10 @@ def _run_sync(factory: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
 
 def _safe_relative(root: Path, relative: str | Path) -> Path:
     """Resolve *relative* inside *root*, rejecting zip-slip style escapes."""
-    base = Path(root).expanduser().resolve()
-    candidate = (base / str(relative)).resolve()
     try:
-        candidate.relative_to(base)
-    except ValueError as exc:
-        raise KBArchiveValidationError(
-            f"Unsafe archive entry path: '{relative}' escapes the archive root"
-        ) from exc
-    return candidate
+        return safe_resolve_relative(root, relative)
+    except ZipSecurityError as exc:
+        raise KBArchiveValidationError(f"Unsafe archive member path: {exc}") from exc
 
 
 def _unique_name(session: Session, model: Any, base: str, max_length: int = 255) -> str:
@@ -200,6 +210,8 @@ def _unique_name(session: Session, model: Any, base: str, max_length: int = 255)
 def _snapshot_knowledge_base(
     session_factory: sessionmaker[Session],
     knowledge_base_id: str,
+    *,
+    include_private_endpoints: bool = False,
 ) -> dict[str, Any]:
     """Read a machine-neutral, fully detached snapshot of one Knowledge Base."""
     with session_factory() as session:
@@ -253,12 +265,18 @@ def _snapshot_knowledge_base(
                     "name": embedding_config.name,
                     "provider_type": embedding_config.provider_type,
                     "model_name": embedding_config.model_name,
-                    "base_url": embedding_config.base_url,
+                    **(
+                        {"base_url": embedding_config.base_url}
+                        if include_private_endpoints and embedding_config.base_url
+                        else {}
+                    ),
                     "dimensions": int(embedding_config.dimensions),
                     "batch_size": int(embedding_config.batch_size or 32),
                     "is_default": bool(embedding_config.is_default),
                     # credential_key_id / has_api_key are deliberately omitted:
                     # secrets live in the OS credential vault and never travel.
+                    # base_url is also omitted unless include_private_endpoints=True
+                    # so internal intranet/vLLM URLs do not leak in portable exports.
                 }
                 if embedding_config is not None
                 else None
@@ -279,6 +297,15 @@ def _snapshot_knowledge_base(
                     "final_top_k": int(retrieval_config.final_top_k),
                     "enable_agentic_mode": bool(retrieval_config.enable_agentic_mode),
                     "max_agent_iterations": int(retrieval_config.max_agent_iterations),
+                    "enable_python_sandbox": bool(
+                        getattr(retrieval_config, "enable_python_sandbox", True)
+                    ),
+                    "enable_data_analyst": bool(
+                        getattr(retrieval_config, "enable_data_analyst", True)
+                    ),
+                    "citation_strictness": str(
+                        getattr(retrieval_config, "citation_strictness", "strict") or "strict"
+                    ),
                     "is_default": bool(retrieval_config.is_default),
                 }
                 if retrieval_config is not None
@@ -370,6 +397,7 @@ def export_knowledge_base(
     *,
     service: KnowledgeBaseService | None = None,
     destination_dir: Path | str | None = None,
+    include_private_endpoints: bool = False,
 ) -> Path:
     """Package a single Knowledge Base into a self-contained ``.qkb.zip``.
 
@@ -379,6 +407,8 @@ def export_knowledge_base(
             and dependency injection); defaults to the process singleton.
         destination_dir: Optional override for the destination folder.  The
             default is ``QUANTIVA_DATA_DIR / "exports"``.
+        include_private_endpoints: Whether to retain private ``base_url``
+            endpoints in ``embedding_configuration`` (omitted by default).
 
     Returns:
         Absolute path to the generated archive.
@@ -388,6 +418,7 @@ def export_knowledge_base(
             kb_id,
             service=service,
             destination_dir=destination_dir,
+            include_private_endpoints=include_private_endpoints,
         )
     )
 
@@ -397,6 +428,7 @@ async def export_knowledge_base_async(
     *,
     service: KnowledgeBaseService | None = None,
     destination_dir: Path | str | None = None,
+    include_private_endpoints: bool = False,
 ) -> Path:
     """Async implementation backing :func:`export_knowledge_base`."""
     kb_id_clean = str(kb_id).strip()
@@ -405,7 +437,10 @@ async def export_knowledge_base_async(
 
     svc = service or get_knowledge_base_service()
     snapshot = await asyncio.to_thread(
-        _snapshot_knowledge_base, svc.session_factory, kb_id_clean
+        _snapshot_knowledge_base,
+        svc.session_factory,
+        kb_id_clean,
+        include_private_endpoints=include_private_endpoints,
     )
 
     index_spec = snapshot["index_metadata"] or {}
@@ -550,13 +585,32 @@ async def export_knowledge_base_async(
 
 # ── Archive reading / validation ──────────────────────────────────────────────
 
-def _read_json_member(zf: zipfile.ZipFile, name: str) -> Any:
+class KBArchivePayloadTooLargeError(KBArchiveValidationError):
+    """Raised when an uploaded archive exceeds configured size bounds."""
+
+
+def _read_json_member(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> Any:
     try:
-        raw = zf.read(name)
+        raw = read_zip_member_bounded(
+            zf,
+            name,
+            max_bytes=max_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
     except KeyError as exc:
         raise KBArchiveValidationError(
             f"Invalid .qkb archive: required member '{name}' is missing"
         ) from exc
+    except ZipSecurityError as exc:
+        raise KBArchiveValidationError(f"Unsafe archive member '{name}': {exc}") from exc
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -565,15 +619,30 @@ def _read_json_member(zf: zipfile.ZipFile, name: str) -> Any:
         ) from exc
 
 
-def _read_jsonl_member(zf: zipfile.ZipFile, name: str) -> list[dict[str, Any]]:
+def _read_jsonl_member(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> list[dict[str, Any]]:
     if name not in zf.namelist():
         return []
     try:
-        raw = zf.read(name).decode("utf-8")
+        raw = read_zip_member_bounded(
+            zf,
+            name,
+            max_bytes=max_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        ).decode("utf-8")
     except (KeyError, UnicodeDecodeError) as exc:
         raise KBArchiveValidationError(
             f"Corrupted .qkb archive: cannot decode '{name}'"
         ) from exc
+    except ZipSecurityError as exc:
+        raise KBArchiveValidationError(f"Unsafe archive member '{name}': {exc}") from exc
     rows: list[dict[str, Any]] = []
     for line_number, line in enumerate(raw.splitlines(), start=1):
         stripped = line.strip()
@@ -593,18 +662,24 @@ def _read_jsonl_member(zf: zipfile.ZipFile, name: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _validate_member_paths(zf: zipfile.ZipFile) -> None:
-    for member in zf.infolist():
-        normalized = member.filename.replace("\\", "/")
-        parts = Path(normalized).parts
-        if (
-            normalized.startswith(("/", "../"))
-            or ".." in parts
-            or (parts and ":" in parts[0])
-        ):
-            raise KBArchiveValidationError(
-                f"Unsafe archive member path: '{member.filename}'"
-            )
+def _validate_member_paths(
+    zf: zipfile.ZipFile,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> list[zipfile.ZipInfo]:
+    try:
+        return validate_zip_members(
+            zf,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
+    except ZipSecurityError as exc:
+        raise KBArchiveValidationError(f"Unsafe archive member: {exc}") from exc
 
 
 def _verify_metadata(metadata: Any) -> dict[str, Any]:
@@ -629,21 +704,58 @@ def _verify_metadata(metadata: Any) -> dict[str, Any]:
     return metadata
 
 
-def _verify_checksums(zf: zipfile.ZipFile, metadata: dict[str, Any]) -> None:
+def _verify_checksums(
+    zf: zipfile.ZipFile,
+    metadata: dict[str, Any],
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> None:
     checksums = metadata.get("checksums")
-    if not checksums:
-        return
-    if not isinstance(checksums, dict):
+    if not isinstance(checksums, dict) or not checksums:
         raise KBArchiveValidationError(
-            "Invalid .qkb archive: checksums must be an object"
+            "Invalid .qkb archive: checksums mapping must be a non-empty object"
         )
-    names = set(zf.namelist())
+
+    members = _validate_member_paths(
+        zf,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+        ratio_check_min_bytes=ratio_check_min_bytes,
+    )
+    file_members = {
+        member.filename: member
+        for member in members
+        if not member.is_dir()
+    }
+
+    for arcname in file_members:
+        if arcname != KB_METADATA_FILE and arcname not in checksums:
+            raise KBArchiveValidationError(
+                f"Archive integrity verification failed: unverified member '{arcname}' is not covered by checksums"
+            )
+
+    total_bytes_counter = [0]
     for arcname, expected in checksums.items():
-        if arcname not in names:
+        if arcname not in file_members:
             raise KBArchiveValidationError(
                 f"Corrupted .qkb archive: expected member '{arcname}' is missing"
             )
-        actual = _sha256(zf.read(arcname))
+        try:
+            actual = stream_hash_zip_member(
+                zf,
+                file_members[arcname],
+                total_bytes_counter=total_bytes_counter,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
+        except ZipSecurityError as exc:
+            raise KBArchiveValidationError(f"Unsafe archive member '{arcname}': {exc}") from exc
         if actual != expected:
             raise KBArchiveValidationError(
                 f"Archive integrity verification failed for '{arcname}' "
@@ -651,14 +763,26 @@ def _verify_checksums(zf: zipfile.ZipFile, metadata: dict[str, Any]) -> None:
             )
 
 
-def _extract_archive(zf: zipfile.ZipFile, destination: Path) -> None:
-    for member in zf.infolist():
-        if member.is_dir():
-            continue
-        target = _safe_relative(destination, member.filename)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(member, "r") as source, open(target, "wb") as sink:
-            shutil.copyfileobj(source, sink)
+def _extract_archive(
+    zf: zipfile.ZipFile,
+    destination: Path,
+    *,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> None:
+    try:
+        safe_extract_zip(
+            zf,
+            destination,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
+    except ZipSecurityError as exc:
+        raise KBArchiveValidationError(f"Unsafe archive member: {exc}") from exc
 
 
 # ── Import resolution helpers ─────────────────────────────────────────────────
@@ -826,6 +950,9 @@ def _resolve_retrieval_configuration(
         final_top_k=int(spec.get("final_top_k") or 8),
         enable_agentic_mode=bool(spec.get("enable_agentic_mode", True)),
         max_agent_iterations=int(spec.get("max_agent_iterations") or 5),
+        enable_python_sandbox=bool(spec.get("enable_python_sandbox", True)),
+        enable_data_analyst=bool(spec.get("enable_data_analyst", True)),
+        citation_strictness=str(spec.get("citation_strictness") or "strict"),
         is_default=False,
     )
     session.add(cloned)
@@ -1208,6 +1335,10 @@ def import_knowledge_base(
     new_name: str | None = None,
     *,
     service: KnowledgeBaseService | None = None,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
 ) -> KnowledgeBase:
     """Import a ``.qkb.zip`` archive as a brand new Knowledge Base.
 
@@ -1219,6 +1350,10 @@ def import_knowledge_base(
             archive_path,
             new_name,
             service=service,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
         )
     )
 
@@ -1228,6 +1363,10 @@ async def import_knowledge_base_async(
     new_name: str | None = None,
     *,
     service: KnowledgeBaseService | None = None,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
 ) -> KnowledgeBase:
     """Async implementation backing :func:`import_knowledge_base`."""
     archive = Path(archive_path).expanduser().resolve()
@@ -1241,21 +1380,68 @@ async def import_knowledge_base_async(
     svc = service or get_knowledge_base_service()
 
     with zipfile.ZipFile(archive, "r") as zf:
-        _validate_member_paths(zf)
-        metadata = _verify_metadata(_read_json_member(zf, KB_METADATA_FILE))
-        _verify_checksums(zf, metadata)
+        _validate_member_paths(
+            zf,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
+        metadata = _verify_metadata(
+            _read_json_member(
+                zf,
+                KB_METADATA_FILE,
+                max_bytes=min(max_entry_bytes, MAX_METADATA_ENTRY_BYTES),
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
+        )
+        _verify_checksums(
+            zf,
+            metadata,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
 
-        documents = _read_json_member(zf, DOCUMENTS_FILE)
+        documents = _read_json_member(
+            zf,
+            DOCUMENTS_FILE,
+            max_bytes=max_entry_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
         if not isinstance(documents, list):
             raise KBArchiveValidationError(
                 "Invalid .qkb archive: documents.json must be a list"
             )
-        chunks = _read_jsonl_member(zf, CHUNKS_FILE)
-        vectors = _read_jsonl_member(zf, VECTORS_FILE)
+        chunks = _read_jsonl_member(
+            zf,
+            CHUNKS_FILE,
+            max_bytes=max_entry_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
+        vectors = _read_jsonl_member(
+            zf,
+            VECTORS_FILE,
+            max_bytes=max_entry_bytes,
+            max_compression_ratio=max_compression_ratio,
+            ratio_check_min_bytes=ratio_check_min_bytes,
+        )
 
         staging_dir = Path(tempfile.mkdtemp(prefix="quantiva_qkb_import_"))
         try:
-            await asyncio.to_thread(_extract_archive, zf, staging_dir)
+            await asyncio.to_thread(
+                _extract_archive,
+                zf,
+                staging_dir,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
 
             for document in documents:
                 if not document.get("id"):
@@ -1432,6 +1618,263 @@ async def import_knowledge_base_async(
     return knowledge_base
 
 
+async def stream_upload_to_tempfile(
+    upload_file: Any,
+    *,
+    max_bytes: int | None = None,
+    chunk_bytes: int = ARCHIVE_READ_CHUNK_BYTES,
+) -> Path:
+    """Stream an incoming UploadFile to a temporary disk file without full RAM buffering."""
+    effective_max = MAX_ARCHIVE_UPLOAD_BYTES if max_bytes is None else max_bytes
+    fd, tmp_name = tempfile.mkstemp(prefix="quantiva_kb_upload_", suffix=".zip")
+    os.close(fd)
+    temp_path = Path(tmp_name)
+    total_written = 0
+    try:
+        with open(temp_path, "wb") as sink:
+            while True:
+                chunk = await upload_file.read(chunk_bytes)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > effective_max:
+                    raise KBArchivePayloadTooLargeError(
+                        f"Uploaded archive exceeds maximum allowed size of {effective_max} bytes"
+                    )
+                sink.write(chunk)
+        if total_written == 0:
+            raise KBArchiveValidationError("Uploaded file is empty")
+        return temp_path
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_manifest_segment(raw_value: Any, *, field_name: str) -> str:
+    value = str(raw_value or "").strip()
+    if (
+        not value
+        or "\x00" in value
+        or "/" in value
+        or "\\" in value
+        or ".." in value
+        or ":" in value
+    ):
+        raise KBArchiveValidationError(
+            f"Unsafe archive member metadata in manifest '{field_name}': '{raw_value}'"
+        )
+    return value
+
+
+async def import_manifest_package_async(
+    archive_path: Path,
+    *,
+    service: KnowledgeBaseService | None = None,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = RATIO_CHECK_MIN_BYTES,
+) -> dict[str, Any]:
+    """Validate and import a manifest-based KB ZIP archive via streaming extraction."""
+    archive = Path(archive_path).expanduser().resolve()
+    if not archive.is_file():
+        raise FileNotFoundError(f"Knowledge base archive not found at: {archive}")
+    if not zipfile.is_zipfile(archive):
+        raise KBArchiveValidationError("Uploaded file is not a valid ZIP archive.")
+
+    svc = service or get_knowledge_base_service()
+    staging_dir = Path(tempfile.mkdtemp(prefix="quantiva_manifest_import_"))
+
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            _validate_member_paths(
+                zf,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
+            if "manifest.json" not in zf.namelist():
+                raise KBArchiveValidationError(
+                    "Invalid package: manifest.json missing."
+                )
+
+            manifest = _read_json_member(
+                zf,
+                "manifest.json",
+                max_bytes=min(max_entry_bytes, MAX_METADATA_ENTRY_BYTES),
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
+            if not isinstance(manifest, dict):
+                raise KBArchiveValidationError(
+                    "Invalid package: manifest.json must be a JSON object."
+                )
+
+            documents = manifest.get("documents", [])
+            if not isinstance(documents, list):
+                raise KBArchiveValidationError(
+                    "Invalid package: manifest documents field must be a list."
+                )
+
+            await asyncio.to_thread(
+                _extract_archive,
+                zf,
+                staging_dir,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_compression_ratio=max_compression_ratio,
+                ratio_check_min_bytes=ratio_check_min_bytes,
+            )
+
+        files_root = (staging_dir / "files").resolve()
+        validated_uploads: list[tuple[Path, str, str | None, dict[str, Any]]] = []
+        for doc_item in documents:
+            if not isinstance(doc_item, dict):
+                raise KBArchiveValidationError(
+                    "Invalid package: manifest document entry must be an object."
+                )
+            doc_id = _validate_manifest_segment(doc_item.get("id"), field_name="id")
+            raw_filename = _validate_manifest_segment(
+                doc_item.get("filename") or "document.bin",
+                field_name="filename",
+            )
+            safe_name = sanitize_filename(raw_filename)
+            candidate_names = [f"{doc_id}_{raw_filename}"]
+            if safe_name != raw_filename:
+                candidate_names.append(f"{doc_id}_{safe_name}")
+
+            matched_path: Path | None = None
+            for rel_name in candidate_names:
+                staged_file = _safe_relative(files_root, rel_name)
+                if staged_file.is_symlink():
+                    raise KBArchiveValidationError(
+                        f"Unsafe archive member symlink rejected: '{rel_name}'"
+                    )
+                if staged_file.is_file():
+                    matched_path = staged_file
+                    break
+
+            if matched_path is not None:
+                if matched_path.stat().st_size > max_entry_bytes:
+                    raise KBArchiveValidationError(
+                        f"Archive member exceeds maximum allowed entry size ({max_entry_bytes} bytes)"
+                    )
+                meta = doc_item.get("metadata")
+                if not isinstance(meta, dict):
+                    meta = doc_item.get("metadata_json")
+                validated_uploads.append(
+                    (
+                        matched_path,
+                        safe_name,
+                        doc_item.get("file_type"),
+                        dict(meta) if isinstance(meta, dict) else {},
+                    )
+                )
+
+        kb_data = manifest.get("knowledge_base")
+        if not isinstance(kb_data, dict):
+            kb_data = {}
+        base_name = str(kb_data.get("name") or "Imported Knowledge Base").strip()
+        target_name = f"{base_name or 'Imported Knowledge Base'} (Imported)"
+        existing_names = {s.name for s in svc.list_knowledge_bases()}
+        candidate_name = target_name
+        counter = 1
+        while candidate_name in existing_names:
+            candidate_name = f"{target_name} {counter}"
+            counter += 1
+
+        new_kb = await svc.create_knowledge_base(
+            name=candidate_name,
+            description=kb_data.get("description"),
+            embedding_config_id=kb_data.get("embedding_config_id"),
+            retrieval_config_id=kb_data.get("retrieval_config_id"),
+        )
+
+        restored_docs = 0
+        for staged_file, safe_name, file_type, metadata_json in validated_uploads:
+            doc_bytes = await asyncio.to_thread(staged_file.read_bytes)
+            try:
+                await svc.upload_document(
+                    knowledge_base_id=new_kb.id,
+                    file_content=doc_bytes,
+                    filename=safe_name,
+                    file_type=file_type,
+                    allow_overwrite=True,
+                    metadata_json=metadata_json,
+                )
+                restored_docs += 1
+            except Exception as exc:
+                logger.warning(
+                    "Failed restoring document %s during KB import: %s",
+                    safe_name,
+                    exc,
+                )
+
+        details = await svc.get_knowledge_base_details(new_kb.id)
+        result = details.to_dict()
+        result["restored_documents"] = restored_docs
+        return result
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+async def import_archive_package_async(
+    archive_path: Path,
+    *,
+    service: KnowledgeBaseService | None = None,
+    max_entry_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_compression_ratio: float | None = None,
+    ratio_check_min_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Import either a full ``.qkb.zip`` package or a manifest v1 ZIP securely."""
+    effective_entry = MAX_ARCHIVE_ENTRY_BYTES if max_entry_bytes is None else max_entry_bytes
+    effective_total = MAX_ARCHIVE_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
+    effective_ratio = MAX_COMPRESSION_RATIO if max_compression_ratio is None else max_compression_ratio
+    effective_ratio_min = RATIO_CHECK_MIN_BYTES if ratio_check_min_bytes is None else ratio_check_min_bytes
+
+    archive = Path(archive_path).expanduser().resolve()
+    if not archive.is_file():
+        raise FileNotFoundError(f"Knowledge base archive not found at: {archive}")
+    if not zipfile.is_zipfile(archive):
+        raise KBArchiveValidationError("Uploaded file is not a valid ZIP archive.")
+
+    svc = service or get_knowledge_base_service()
+    with zipfile.ZipFile(archive, "r") as zf:
+        _validate_member_paths(
+            zf,
+            max_entry_bytes=effective_entry,
+            max_total_bytes=effective_total,
+            max_compression_ratio=effective_ratio,
+            ratio_check_min_bytes=effective_ratio_min,
+        )
+        names = set(zf.namelist())
+
+    if KB_METADATA_FILE in names:
+        imported_kb = await import_knowledge_base_async(
+            archive,
+            service=svc,
+            max_entry_bytes=effective_entry,
+            max_total_bytes=effective_total,
+            max_compression_ratio=effective_ratio,
+            ratio_check_min_bytes=effective_ratio_min,
+        )
+        details = await svc.get_knowledge_base_details(imported_kb.id)
+        result = details.to_dict()
+        result["restored_documents"] = int(details.document_count or 0)
+        return result
+
+    return await import_manifest_package_async(
+        archive,
+        service=svc,
+        max_entry_bytes=effective_entry,
+        max_total_bytes=effective_total,
+        max_compression_ratio=effective_ratio,
+        ratio_check_min_bytes=effective_ratio_min,
+    )
+
+
 __all__ = [
     "ARCHIVE_SUFFIX",
     "CHUNKS_FILE",
@@ -1442,9 +1885,13 @@ __all__ = [
     "QKB_FORMAT_VERSION",
     "VECTORS_FILE",
     "KBArchiveError",
+    "KBArchivePayloadTooLargeError",
     "KBArchiveValidationError",
     "export_knowledge_base",
     "export_knowledge_base_async",
+    "import_archive_package_async",
     "import_knowledge_base",
     "import_knowledge_base_async",
+    "import_manifest_package_async",
+    "stream_upload_to_tempfile",
 ]

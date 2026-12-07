@@ -1,131 +1,249 @@
-"""AST-validated Python execution in a killable, clean-environment subprocess.
+"""AST-validated Python execution in an OS-constrained, killable subprocess.
 
-This is a strong application-level boundary for local calculations, not a
-replacement for an operating-system sandbox.  Code is validated before spawn,
-executed with restricted builtins/imports, receives no parent environment, and
-is terminated after a strict wall-clock timeout.
+Code is validated against an AST policy before spawn (and again inside the
+isolated child worker), executed with restricted builtins/imports and a
+scrubbed environment, constrained via Win32 Job Objects on Windows (or
+``resource.setrlimit`` on POSIX), and killed after a wall-clock timeout.
 """
 from __future__ import annotations
 
-import ast
 import asyncio
+import ctypes
 import json
 import os
 import sys
-from dataclasses import dataclass
+from ctypes import wintypes
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
-SAFE_MODULES = frozenset(
-    {
-        "math",
-        "statistics",
-        "decimal",
-        "fractions",
-        "datetime",
-        "json",
-        "re",
-        "collections",
-        "itertools",
-        "pandas",
-        "numpy",
-    }
+from app.security._sandbox_worker import (
+    BLOCKED_ATTRIBUTES,
+    BLOCKED_CALLS,
+    BLOCKED_MODULES,
+    DYNAMIC_ATTRIBUTE_CALLS,
+    SAFE_MODULES,
+    SAFE_SUBMODULES,
+    SandboxValidationError,
+    validate_python_code,
 )
 
-BLOCKED_MODULES = frozenset(
-    {
-        "os",
-        "sys",
-        "subprocess",
-        "shutil",
-        "socket",
-        "http",
-        "urllib",
-        "requests",
-        "httpx",
-        "pathlib",
-        "ctypes",
-        "winreg",
-        "multiprocessing",
-        "threading",
-        "importlib",
-        "inspect",
-        "builtins",
-    }
-)
+DEFAULT_MAX_MEMORY_MB = 512
 
-BLOCKED_CALLS = frozenset(
-    {
-        "eval",
-        "exec",
-        "compile",
-        "__import__",
-        "input",
-        "breakpoint",
-        "globals",
-        "locals",
-        "vars",
-        "dir",
-        "getattr",
-        "setattr",
-        "delattr",
-    }
-)
+# ── Win32 Job Object Constants & Structures (Windows 10/11 isolation) ─────────
 
-BLOCKED_ATTRIBUTES = frozenset(
-    {
-        "system",
-        "popen",
-        "spawn",
-        "fork",
-        "kill",
-        "remove",
-        "unlink",
-        "rmdir",
-        "rmtree",
-        "chmod",
-        "chown",
-        "connect",
-        "request",
-        "urlopen",
-        "read_csv",
-        "read_excel",
-        "read_pickle",
-        "read_parquet",
-        "read_feather",
-        "read_fwf",
-        "read_html",
-        "read_json",
-        "read_orc",
-        "read_sas",
-        "read_spss",
-        "read_sql",
-        "read_stata",
-        "read_table",
-        "read_xml",
-        "read_clipboard",
-        "to_csv",
-        "to_excel",
-        "to_pickle",
-        "to_parquet",
-        "to_feather",
-        "tofile",
-        "load",
-        "loadtxt",
-        "save",
-        "savetxt",
-        "genfromtxt",
-        "fromfile",
-        "memmap",
-        "ctypeslib",
-        "load_library",
-        "excelfile",
-    }
-)
+_JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+_JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+_CREATE_SUSPENDED = 0x00000004
+_CREATE_NO_WINDOW = 0x08000000
+
+_kernel32_dll: Any | None = None
 
 
-class SandboxValidationError(ValueError):
-    """Raised when code violates the sandbox AST policy."""
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _get_kernel32() -> Any:
+    """Return lazily configured ctypes kernel32 handle on Windows."""
+    global _kernel32_dll
+    if _kernel32_dll is not None:
+        return _kernel32_dll
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+    k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32First.restype = wintypes.BOOL
+
+    k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32Next.restype = wintypes.BOOL
+
+    k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenThread.restype = wintypes.HANDLE
+
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD
+
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    _kernel32_dll = k32
+    return k32
+
+
+class _WindowsJobObject:
+    """Manages a Win32 Job Object with process-tree kill, process count, and RAM caps."""
+
+    def __init__(
+        self,
+        *,
+        max_memory_bytes: int,
+        active_process_limit: int = 1,
+    ) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("_WindowsJobObject is only supported on Windows")
+        if max_memory_bytes <= 0:
+            raise ValueError("max_memory_bytes must be positive")
+        if active_process_limit <= 0:
+            raise ValueError("active_process_limit must be positive")
+
+        self._k32 = _get_kernel32()
+        handle = self._k32.CreateJobObjectW(None, None)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._handle: int | None = int(handle)
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        )
+        info.BasicLimitInformation.ActiveProcessLimit = int(active_process_limit)
+        info.ProcessMemoryLimit = int(max_memory_bytes)
+
+        ok = self._k32.SetInformationJobObject(
+            self._handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            self.close()
+            raise ctypes.WinError(err)
+
+    @property
+    def handle(self) -> int | None:
+        return self._handle
+
+    def assign_pid(self, pid: int) -> None:
+        """Bind *pid* to this Job Object before child execution begins."""
+        if not self._handle:
+            raise RuntimeError("Job Object handle is closed")
+        h_process = self._k32.OpenProcess(
+            _PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
+            False,
+            int(pid),
+        )
+        if not h_process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            ok = self._k32.AssignProcessToJobObject(self._handle, h_process)
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self._k32.CloseHandle(h_process)
+
+    def resume_pid(self, pid: int) -> None:
+        """Resume all suspended threads belonging to *pid*."""
+        snapshot = self._k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        invalid_handle = wintypes.HANDLE(-1).value
+        if not snapshot or snapshot == invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = _THREADENTRY32()
+            entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+            has_next = self._k32.Thread32First(snapshot, ctypes.byref(entry))
+            target_pid = int(pid)
+            while has_next:
+                if entry.th32OwnerProcessID == target_pid:
+                    h_thread = self._k32.OpenThread(
+                        _THREAD_SUSPEND_RESUME,
+                        False,
+                        entry.th32ThreadID,
+                    )
+                    if h_thread:
+                        try:
+                            self._k32.ResumeThread(h_thread)
+                        finally:
+                            self._k32.CloseHandle(h_thread)
+                has_next = self._k32.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            self._k32.CloseHandle(snapshot)
+
+    def close(self) -> None:
+        """Close the Job Object handle, terminating every process in the job."""
+        handle = self._handle
+        self._handle = None
+        if handle:
+            self._k32.CloseHandle(handle)
+
+    def __enter__(self) -> _WindowsJobObject:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,75 +268,6 @@ class SandboxResult:
         return self.to_dict().get(key, default)
 
 
-class _SandboxASTValidator(ast.NodeVisitor):
-    def __init__(self, scratch_dir: Path) -> None:
-        self.scratch_dir = scratch_dir.resolve()
-
-    def fail(self, node: ast.AST, message: str) -> None:
-        line = getattr(node, "lineno", "?")
-        raise SandboxValidationError(f"{message} (line {line})")
-
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            root = alias.name.split(".", 1)[0]
-            if root in BLOCKED_MODULES or root not in SAFE_MODULES:
-                self.fail(node, f"Import of '{root}' is not allowed")
-        self.generic_visit(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        root = (node.module or "").split(".", 1)[0]
-        if node.level or root in BLOCKED_MODULES or root not in SAFE_MODULES:
-            self.fail(node, f"Import from '{root or 'relative module'}' is not allowed")
-        if any(alias.name == "*" for alias in node.names):
-            self.fail(node, "Wildcard imports are not allowed")
-        for alias in node.names:
-            if alias.name.lower() in BLOCKED_ATTRIBUTES:
-                self.fail(node, f"Import of '{alias.name}' is not allowed")
-        self.generic_visit(node)
-
-    def visit_Name(self, node: ast.Name) -> None:
-        if node.id.startswith("__") or node.id in BLOCKED_CALLS:
-            self.fail(node, f"Name '{node.id}' is not allowed")
-
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        attribute = node.attr.lower()
-        if attribute.startswith("_") or attribute in BLOCKED_ATTRIBUTES:
-            self.fail(node, f"Attribute '{node.attr}' is not allowed")
-        self.generic_visit(node)
-
-    def visit_Call(self, node: ast.Call) -> None:
-        if isinstance(node.func, ast.Name):
-            if node.func.id in BLOCKED_CALLS:
-                self.fail(node, f"Call to '{node.func.id}' is not allowed")
-            if node.func.id == "open":
-                self._validate_open(node)
-        self.generic_visit(node)
-
-    def _validate_open(self, node: ast.Call) -> None:
-        if not node.args:
-            self.fail(node, "open() requires a scratch-directory path")
-        path_node = node.args[0]
-        if not isinstance(path_node, ast.Constant) or not isinstance(path_node.value, str):
-            # Dynamic paths are checked again by the worker's safe_open.
-            return
-        candidate = Path(path_node.value)
-        if not candidate.is_absolute():
-            candidate = self.scratch_dir / candidate
-        try:
-            candidate.resolve().relative_to(self.scratch_dir)
-        except ValueError:
-            self.fail(node, "open() may only access the sandbox scratch directory")
-
-
-def validate_python_code(code: str, scratch_dir: Path) -> None:
-    """Parse and validate code without executing it."""
-    try:
-        tree = ast.parse(code, mode="exec")
-    except SyntaxError as exc:
-        raise SandboxValidationError(f"Invalid Python syntax: {exc.msg}") from exc
-    _SandboxASTValidator(scratch_dir).visit(tree)
-
-
 class LocalPythonSandbox:
     """Execute bounded calculations under Quantiva's local scratch directory."""
 
@@ -229,9 +278,12 @@ class LocalPythonSandbox:
         timeout_seconds: float = 15.0,
         max_code_bytes: int = 32_000,
         max_output_bytes: int = 65_536,
+        max_memory_mb: int = DEFAULT_MAX_MEMORY_MB,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        if max_memory_mb <= 0:
+            raise ValueError("max_memory_mb must be positive")
         if data_dir is None:
             from app.config import settings
 
@@ -241,7 +293,35 @@ class LocalPythonSandbox:
         self.timeout_seconds = float(timeout_seconds)
         self.max_code_bytes = int(max_code_bytes)
         self.max_output_bytes = int(max_output_bytes)
+        self.max_memory_mb = int(max_memory_mb)
+        self.max_memory_bytes = self.max_memory_mb * 1024 * 1024
         self._worker = Path(__file__).with_name("_sandbox_worker.py")
+
+    def build_worker_command(self) -> list[str]:
+        """Return the subprocess argv matching frozen PyInstaller vs dev Python."""
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--sandbox-worker"]
+        return [sys.executable, "-I", str(self._worker)]
+
+    @staticmethod
+    def _effective_active_process_limit() -> int:
+        """Return ActiveProcessLimit accounting for Windows venvlauncher wrapper processes.
+
+        In frozen PyInstaller builds and standard Python installs a single process runs
+        the worker (`ActiveProcessLimit = 1`). Under a Windows virtualenv launcher
+        (`venvlauncher.exe`), the launcher stays resident while spawning its single
+        underlying base `python.exe`, leaving zero spare spawn capacity (`2 - 2 = 0`).
+        """
+        if sys.platform != "win32" or getattr(sys, "frozen", False):
+            return 1
+        base_exe = getattr(sys, "_base_executable", sys.executable)
+        if (
+            sys.prefix != sys.base_prefix
+            and os.path.normcase(os.path.realpath(sys.executable))
+            != os.path.normcase(os.path.realpath(base_exe))
+        ):
+            return 2
+        return 1
 
     def validate(self, code: str) -> None:
         if not isinstance(code, str) or not code.strip():
@@ -261,55 +341,78 @@ class LocalPythonSandbox:
                 "code": code,
                 "scratch_dir": str(self.scratch_dir),
                 "max_output_bytes": self.max_output_bytes,
+                "max_memory_bytes": self.max_memory_bytes,
+                "timeout_seconds": self.timeout_seconds,
             }
         ).encode("utf-8")
         # Do not inherit API keys, credentials, proxy variables, PATH, HOME, or
-        # any other parent process environment.  Python is invoked by absolute
+        # any other parent process environment.  Worker is invoked by absolute
         # path and receives only deterministic interpreter controls.
         clean_env = {
             "PYTHONIOENCODING": "utf-8",
             "PYTHONHASHSEED": "0",
         }
+        if sys.platform == "win32" and os.environ.get("SYSTEMROOT"):
+            clean_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        cmd = self.build_worker_command()
         creationflags = 0
-        if os.name == "nt":
-            creationflags = getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0)
-            if not creationflags:
-                creationflags = 0x08000000
-        try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-I",
-                str(self._worker),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(self.scratch_dir),
-                env=clean_env,
-                creationflags=creationflags,
-            )
-        except OSError as exc:
-            return SandboxResult(False, error=f"Sandbox process failed: {exc}")
+        job: _WindowsJobObject | None = None
+        if sys.platform == "win32":
+            creationflags = _CREATE_NO_WINDOW | _CREATE_SUSPENDED
+            try:
+                job = _WindowsJobObject(
+                    max_memory_bytes=self.max_memory_bytes,
+                    active_process_limit=self._effective_active_process_limit(),
+                )
+            except OSError as exc:
+                return SandboxResult(False, error=f"Sandbox Job Object setup failed: {exc}")
+        elif os.name == "nt":
+            creationflags = _CREATE_NO_WINDOW
 
+        process = None
         try:
-            stdout, _stderr = await asyncio.wait_for(
-                process.communicate(payload),
-                timeout=self.timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            return SandboxResult(
-                False,
-                error=(
-                    "TimeoutError: execution exceeded "
-                    f"{self.timeout_seconds:g} seconds"
-                ),
-                timed_out=True,
-            )
-        finally:
-            if process.returncode is None:
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(self.scratch_dir),
+                    env=clean_env,
+                    creationflags=creationflags,
+                )
+            except OSError as exc:
+                return SandboxResult(False, error=f"Sandbox process failed: {exc}")
+
+            if job is not None:
+                job.assign_pid(process.pid)
+                job.resume_pid(process.pid)
+
+            try:
+                stdout, _stderr = await asyncio.wait_for(
+                    process.communicate(payload),
+                    timeout=self.timeout_seconds,
+                )
+            except asyncio.TimeoutError:
                 process.kill()
                 await process.wait()
+                return SandboxResult(
+                    False,
+                    error=(
+                        "TimeoutError: execution exceeded "
+                        f"{self.timeout_seconds:g} seconds"
+                    ),
+                    timed_out=True,
+                )
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                    await process.wait()
+                except ProcessLookupError:
+                    pass
+            if job is not None:
+                job.close()
 
         if len(stdout) > self.max_output_bytes * 2:
             return SandboxResult(False, error="Sandbox output exceeded the size limit")
@@ -330,10 +433,16 @@ class LocalPythonSandbox:
 
 
 __all__ = [
+    "BLOCKED_ATTRIBUTES",
+    "BLOCKED_CALLS",
     "BLOCKED_MODULES",
+    "DEFAULT_MAX_MEMORY_MB",
+    "DYNAMIC_ATTRIBUTE_CALLS",
     "LocalPythonSandbox",
     "SAFE_MODULES",
+    "SAFE_SUBMODULES",
     "SandboxResult",
     "SandboxValidationError",
+    "_WindowsJobObject",
     "validate_python_code",
 ]

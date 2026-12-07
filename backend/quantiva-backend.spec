@@ -20,11 +20,14 @@ Design Notes:
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 
+from PyInstaller.building.datastruct import Tree
 from PyInstaller.utils.hooks import (
     collect_data_files,
+    collect_dynamic_libs,
     collect_submodules,
     copy_metadata,
 )
@@ -63,9 +66,11 @@ hidden_imports = [
     "sqlalchemy.sql.default_comparator",
     "sqlalchemy.dialects.sqlite",
     "sqlite3",
-
-    # ── Async SQLite (SQLAlchemy asyncio dialect) ─────────────────────────
     "aiosqlite",
+
+    # ── Local Vector DB & ONNX Runtime ────────────────────────────────────
+    "qdrant_client",
+    "onnxruntime",
 
     # ── Tokeniser extension registry (tiktoken) ──────────────────────────
     "tiktoken_ext.openai_public",
@@ -78,11 +83,14 @@ hidden_imports = [
     "torch",
     "torch.utils",
 
-    # ── Document parsers ─────────────────────────────────────────────────
+    # ── Document parsers & security ───────────────────────────────────────
     "pypdfium2",
     "pypdfium2._helpers",
     "docx",
     "openpyxl",
+    "defusedxml",
+    "defusedxml.ElementTree",
+    "pymupdf",
     "fitz",                     # PyMuPDF
 
     # ── Web / API ────────────────────────────────────────────────────────
@@ -113,17 +121,11 @@ hidden_imports = [
     # ── Restricted sandbox ───────────────────────────────────────────────
     "RestrictedPython",
 
-    # ── PII detection ────────────────────────────────────────────────────
-    "presidio_analyzer",
-    "presidio_anonymizer",
-
     # ── Observability ────────────────────────────────────────────────────
     "prometheus_client",
 
-    # ── Provider SDKs (lazy-loaded behind interfaces) ────────────────────
+    # ── Provider SDKs (OpenAI-compatible / Anthropic use httpx directly) ──
     "google.genai",
-    "openai",
-    "anthropic",
     "httpx",
     "httpcore",
     "h11",
@@ -150,14 +152,17 @@ for pkg in [
     "pydantic",
     "keyring",
     "transformers",
+    "sentence_transformers",
+    "qdrant_client",
 ]:
     hidden_imports += collect_submodules(pkg)
 
 
-# ── Data files ────────────────────────────────────────────────────────────────
+# ── Data files & extra native binaries ────────────────────────────────────────
 # Non-Python files that must be bundled (model configs, tokeniser vocabs, etc.)
 
 datas = []
+extra_binaries = []
 
 # Collect package metadata needed at runtime by importlib.metadata / pkg_resources.
 for pkg_name in [
@@ -171,11 +176,13 @@ for pkg_name in [
     "transformers",
     "keyring",
     "pypdfium2",
+    "qdrant-client",
+    "onnxruntime",
+    "aiosqlite",
+    "defusedxml",
     "tiktoken",
     "sse_starlette",
     "platformdirs",
-    "presidio_analyzer",
-    "presidio_anonymizer",
     "prometheus_client",
     "tabulate",
     "h11",
@@ -194,31 +201,53 @@ for pkg_name in [
     "sentence_transformers",
     "transformers",
     "pypdfium2",
+    "onnxruntime",
     "tiktoken",
     "tiktoken_ext",
-    "presidio_analyzer",
 ]:
     try:
         datas += collect_data_files(pkg_name)
     except Exception:
         pass
 
-# Include the entire app package tree as data for any dynamic imports.
-datas += [(str(APP_DIR), "app")]
+for pkg_name in ["onnxruntime"]:
+    try:
+        extra_binaries += collect_dynamic_libs(pkg_name)
+    except Exception:
+        pass
+
+# Include the app package tree without stale __pycache__/.pyc files for worker/dynamic loading.
+app_tree = Tree(str(APP_DIR), prefix="app", excludes=["*.pyc", "__pycache__"])
+
+# Bundle portable Tesseract OCR directory if provisioned at build time.
+for tesseract_candidate in (
+    BACKEND_DIR / "vendor" / "tesseract",
+    APP_DIR / "ingestion" / "vendor" / "tesseract",
+):
+    if tesseract_candidate.is_dir() and (tesseract_candidate / "tesseract.exe").is_file():
+        datas += [(str(tesseract_candidate), "tesseract")]
+        break
 
 
 # ── Excludes ──────────────────────────────────────────────────────────────────
-# Strip bloat that never runs in the packaged desktop app.
+# Strip bloat and legacy SaaS/cloud packages not used in the desktop app.
 
 excludes = [
-    # GUI / plotting (not needed in a headless API server)
+    # Interactive / GUI toolkits (matplotlib headless Figure stays available for chart_generator)
     "tkinter",
     "_tkinter",
     "Tkinter",
-    "matplotlib",
+    "PyQt5",
+    "PyQt6",
+    "PySide2",
+    "PySide6",
     "matplotlib.tests",
     "mpl_toolkits",
     "pylab",
+
+    # PyMuPDF optional heavy layout/ONNX subtree (Quantiva uses core fitz text/table extraction)
+    "pymupdf.layout",
+    "pymupdf_layout",
 
     # Interactive / notebook
     "IPython",
@@ -236,7 +265,6 @@ excludes = [
     "pytest_asyncio",
     "pytest_cov",
     "coverage",
-    "unittest",
     "doctest",
 
     # Development tools
@@ -245,20 +273,23 @@ excludes = [
     "wheel",
     "distutils",
 
-    # CUDA libraries (CPU-only build; saves > 2 GB)
-    "torch.cuda",
-    "torch.distributed",
-    "torch.backends.cudnn",
+    # CUDA compilers/extensions not installed in CPU-only wheel (CUDA DLLs filtered below)
     "triton",
     "apex",
 
-    # Migration-era cloud services not needed in desktop
+    # Migration-era cloud/SaaS packages not used in desktop mode
     "celery",
     "redis",
     "asyncpg",
     "boto3",
     "botocore",
+    "aiobotocore",
     "s3transfer",
+    "spacy",
+    "thinc",
+    "blis",
+    "presidio_analyzer",
+    "presidio_anonymizer",
 ]
 
 
@@ -267,7 +298,7 @@ excludes = [
 a = Analysis(
     [str(BACKEND_DIR / "run_desktop_backend.py")],
     pathex=[str(BACKEND_DIR)],
-    binaries=[],
+    binaries=extra_binaries,
     datas=datas,
     hiddenimports=hidden_imports,
     hookspath=[str(BACKEND_DIR / "pyinstaller_hooks")],
@@ -278,7 +309,7 @@ a = Analysis(
     optimize=0,
 )
 
-# ── Filter out CUDA / cuDNN / NCCL binaries that may still leak through ──────
+# ── Filter out CUDA DLLs & deduplicate OpenBLAS DLLs ─────────────────────────
 
 CUDA_PATTERNS = (
     "cublas",
@@ -294,11 +325,27 @@ CUDA_PATTERNS = (
     "nvToolsExt",
 )
 
-a.binaries = [
+filtered_binaries = [
     (name, path, typ)
     for name, path, typ in a.binaries
     if not any(pat.lower() in name.lower() for pat in CUDA_PATTERNS)
 ]
+
+# Deduplicate OpenBLAS DLLs (`libopenblas*.dll` and same-ABI hashed copies) so bloat isn't duplicated.
+seen_openblas_keys = set()
+deduped_binaries = []
+for name, path, typ in filtered_binaries:
+    base_name = os.path.basename(name).lower()
+    if "openblas" in base_name and base_name.endswith(".dll"):
+        if base_name.startswith("libopenblas"):
+            key = "libopenblas"
+        else:
+            key = re.sub(r"[._-][0-9a-f]{8,}(?=\.dll$)", "", base_name)
+        if key in seen_openblas_keys:
+            continue
+        seen_openblas_keys.add(key)
+    deduped_binaries.append((name, path, typ))
+a.binaries = deduped_binaries
 
 
 # ── PYZ (compressed Python archive) ──────────────────────────────────────────
@@ -307,6 +354,9 @@ pyz = PYZ(a.pure, a.zipped_data)
 
 
 # ── EXE ───────────────────────────────────────────────────────────────────────
+
+_ICON_PATH = BACKEND_DIR.parent / "src-tauri" / "icons" / "icon.ico"
+_VERSION_FILE = BACKEND_DIR / "version_info.txt"
 
 exe = EXE(
     pyz,
@@ -324,10 +374,8 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(BACKEND_DIR.parent / "frontend" / "src-tauri" / "icons" / "icon.ico")
-         if (BACKEND_DIR.parent / "frontend" / "src-tauri" / "icons" / "icon.ico").exists()
-         else None,
-    version_info=None,
+    icon=str(_ICON_PATH) if _ICON_PATH.exists() else None,
+    version=str(_VERSION_FILE) if _VERSION_FILE.exists() else None,
 )
 
 
@@ -337,6 +385,7 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    app_tree,
     strip=False,
     upx=False,
     upx_exclude=[],

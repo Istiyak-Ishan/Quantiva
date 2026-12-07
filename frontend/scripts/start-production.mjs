@@ -12,7 +12,16 @@ const server = [
   path.join(standalone, 'frontend', 'server.js'),
 ].find(fs.existsSync);
 
-if (fs.existsSync(outDir)) {
+if (server && process.env.NEXT_BUILD_TARGET !== 'export') {
+  const directory = path.dirname(server);
+  if (fs.existsSync(path.join(root, 'public'))) {
+    fs.cpSync(path.join(root, 'public'), path.join(directory, 'public'), { recursive: true });
+  }
+  fs.cpSync(path.join(root, '.next', 'static'), path.join(directory, '.next', 'static'), { recursive: true });
+  process.env.HOSTNAME ??= process.env.NEXT_PUBLIC_WEB_DEMO === 'true' ? '0.0.0.0' : '127.0.0.1';
+  process.env.PORT ??= '3000';
+  await import(pathToFileURL(server).href);
+} else if (fs.existsSync(outDir)) {
   const port = parseInt(process.env.PORT || '3000', 10);
   const hostname = process.env.HOSTNAME || '127.0.0.1';
 
@@ -70,15 +79,6 @@ if (fs.existsSync(outDir)) {
   httpServer.listen(port, hostname, () => {
     console.log(`Serving static export from ${outDir} at http://${hostname}:${port}`);
   });
-} else if (server) {
-  const directory = path.dirname(server);
-  if (fs.existsSync(path.join(root, 'public'))) {
-    fs.cpSync(path.join(root, 'public'), path.join(directory, 'public'), { recursive: true });
-  }
-  fs.cpSync(path.join(root, '.next', 'static'), path.join(directory, '.next', 'static'), { recursive: true });
-  process.env.HOSTNAME ??= '127.0.0.1';
-  process.env.PORT ??= '3000';
-  await import(pathToFileURL(server).href);
 } else {
   throw new Error('Production build missing. Run npm run build first.');
 }

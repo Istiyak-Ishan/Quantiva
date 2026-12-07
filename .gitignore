@@ -59,16 +59,43 @@ node_modules/
 .pnp.*
 frontend/dist/
 frontend/build/
+frontend/out/
 .next/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+.eslintcache
 frontend/AGENTS.md
 frontend/CLAUDE.md
 
 # -----------------------
-# Logs & Databases
+# Rust & Tauri Desktop
+# -----------------------
+src-tauri/target/
+*.pdb
+
+# -----------------------
+# PyInstaller & Native Vendor
+# -----------------------
+backend/vendor/
+
+# -----------------------
+# Logs, Databases & Archives
 # -----------------------
 *.log
+*.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.qkb
+*.qbak
+quantiva_data/
 redis_data/
 postgres_data/
 qdrant_data/
@@ -92,6 +119,7 @@ Thumbs.db
 .coverage
 .coverage.*
 .cache
+htmlcov/
 nosetests.xml
 coverage.xml
 *.cover
@@ -100,6 +128,8 @@ coverage.xml
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+test-results/
+playwright-report/
 frontend/test-results/
 frontend/playwright-report/
 
@@ -111,3 +141,5 @@ quantiva_learn/
 
 # Antigravity Skills
 .agent/
+
+LIVE_QA_BUGS.md

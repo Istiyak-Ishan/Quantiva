@@ -10,6 +10,9 @@ venv
 .ruff_cache
 .coverage
 htmlcov
+dist
+build
+vendor
 tests
 *.log
 .git

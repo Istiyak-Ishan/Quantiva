@@ -4,14 +4,23 @@
 //! - Ephemeral port allocation (127.0.0.1:0)
 //! - Cryptographic 32-byte hex IPC token generation
 //! - Headless child process spawning (CREATE_NO_WINDOW on Windows)
-//! - Health check polling (GET /api/v1/system/health every 250ms up to 30s)
+//! - Health check polling (GET /api/v1/system/health with exponential backoff up to 90s)
+//! - Port-bind collision retry handling
 //! - Real-time startup progress / error event emission
 //! - Graceful shutdown and process tree termination
 
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_START_ATTEMPTS: usize = 5;
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 // ── Types & Payloads ──────────────────────────────────────────────────────────
 
@@ -104,21 +113,15 @@ impl BackendManager {
         }
     }
 
-    /// Spawns the child process and polls until healthy or timeout.
+    /// Spawns the child process and polls until healthy or timeout, retrying on port-bind collisions.
     pub async fn start(&self, app: &AppHandle) -> Result<BackendConnectionInfo, String> {
-        // 1. Allocate ephemeral port and IPC token.
-        let port = allocate_ephemeral_port()?;
-        let ipc_token = generate_ipc_token();
-        let base_url = format!("http://127.0.0.1:{}", port);
+        let (binary, prefix_args) = resolve_backend_command()?;
+        let overall_start = Instant::now();
 
-        // Update state to "starting"
-        {
-            let mut state = self.state.lock().unwrap();
-            state.port = port;
-            state.ipc_token = ipc_token.clone();
-            state.base_url = base_url.clone();
-            state.status = "starting".to_string();
-        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let _ = app.emit(
             "backend-startup-progress",
@@ -129,104 +132,240 @@ impl BackendManager {
             },
         );
 
-        // 2. Resolve backend binary or Python script.
-        let (binary, prefix_args) = resolve_backend_command()?;
-
-        // 3. Spawn child process without console flash on Windows.
-        let parent_pid = std::process::id();
-        let mut cmd = std::process::Command::new(&binary);
-        for arg in &prefix_args {
-            cmd.arg(arg);
-        }
-        cmd.arg("--port")
-            .arg(port.to_string())
-            .arg("--token")
-            .arg(&ipc_token)
-            .arg("--parent-pid")
-            .arg(parent_pid.to_string());
-
-        cmd.env("QUANTIVA_IPC_TOKEN", &ipc_token);
-        cmd.env("PYTHONIOENCODING", "utf-8");
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn backend process: {}", e))?;
-
-        // Store child process handle
-        {
-            let mut state = self.state.lock().unwrap();
-            state.child = Some(child);
-        }
-
-        // 4. Poll health check endpoint every 250ms (up to 30s)
-        let health_url = format!("{}/api/v1/system/health", base_url);
-        let start_time = Instant::now();
-        let timeout = Duration::from_secs(30);
-        let poll_interval = Duration::from_millis(250);
-
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(1500))
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
-
         let mut last_stage_emitted = String::new();
 
-        while start_time.elapsed() < timeout {
-            // Check if child exited prematurely
-            {
-                let mut state = self.state.lock().unwrap();
-                if let Some(ref mut child) = state.child {
-                    if let Ok(Some(exit_status)) = child.try_wait() {
-                        let err_msg = format!(
-                            "Backend process terminated prematurely with status: {}",
-                            exit_status
-                        );
-                        state.status = "error".to_string();
-                        let _ = app.emit(
-                            "backend-startup-error",
-                            StartupErrorPayload {
-                                error: err_msg.clone(),
-                                details: None,
-                            },
-                        );
-                        return Err(err_msg);
-                    }
-                }
+        for attempt in 1..=MAX_START_ATTEMPTS {
+            if overall_start.elapsed() >= STARTUP_TIMEOUT {
+                break;
             }
 
-            let elapsed_ms = start_time.elapsed().as_millis() as u64;
+            // 1. Allocate ephemeral port and IPC token for this attempt.
+            let port = allocate_ephemeral_port()?;
+            let ipc_token = generate_ipc_token();
+            let base_url = format!("http://127.0.0.1:{}", port);
 
-            // Emit contextual progress events as time progresses
-            let (stage, msg) = if elapsed_ms < 1500 {
-                ("database", "Initializing SQLite database & WAL journal...")
-            } else if elapsed_ms < 4000 {
-                ("storage", "Loading storage & vector stores...")
-            } else {
-                ("providers", "Detecting AI providers & hardware capabilities...")
-            };
+            {
+                let mut state = self.state.lock().unwrap();
+                state.port = port;
+                state.ipc_token = ipc_token.clone();
+                state.base_url = base_url.clone();
+                state.status = "starting".to_string();
+            }
 
-            if last_stage_emitted != stage {
-                last_stage_emitted = stage.to_string();
-                let _ = app.emit(
-                    "backend-startup-progress",
-                    StartupProgressPayload {
-                        stage: stage.to_string(),
-                        message: msg.to_string(),
-                        elapsed_ms,
-                    },
+            // 2. Spawn child process without console flash on Windows.
+            let parent_pid = std::process::id();
+            let mut cmd = std::process::Command::new(&binary);
+            for arg in &prefix_args {
+                cmd.arg(arg);
+            }
+            cmd.arg("--port")
+                .arg(port.to_string())
+                .arg("--token")
+                .arg(&ipc_token)
+                .arg("--parent-pid")
+                .arg(parent_pid.to_string());
+
+            cmd.env("QUANTIVA_IPC_TOKEN", &ipc_token);
+            cmd.env("PYTHONIOENCODING", "utf-8");
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::piped());
+
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+
+            let sidecar_log_path = resolve_quantiva_data_dir().join("logs").join("sidecar.log");
+            if let Some(parent) = sidecar_log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut log_file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sidecar_log_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    log_file,
+                    "[BackendManager] Spawning backend sidecar on {} (attempt {})",
+                    base_url, attempt
                 );
             }
 
-            // Health poll
-            match client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let _health: Option<HealthResponse> = resp.json().await.ok();
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn backend process: {}", e))?;
+
+            let stderr_lines = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(64)));
+            let stderr_log_path = sidecar_log_path.clone();
+            let stderr_handle = child.stderr.take().map(|pipe| {
+                let buf = Arc::clone(&stderr_lines);
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut log_file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&stderr_log_path)
+                        .ok();
+                    let reader = BufReader::new(pipe);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(ref mut file) = log_file {
+                            let _ = writeln!(file, "{}", line);
+                        }
+                        let mut guard = buf.lock().unwrap();
+                        if guard.len() >= 64 {
+                            guard.pop_front();
+                        }
+                        guard.push_back(line);
+                    }
+                })
+            });
+
+            {
+                let mut state = self.state.lock().unwrap();
+                state.child = Some(child);
+            }
+
+            // 3. Poll health check endpoint with bounded exponential backoff.
+            let health_url = format!("{}/api/v1/system/health", base_url);
+            let info_url = format!("{}/api/v1/system/info", base_url);
+            let mut poll_delay = INITIAL_POLL_INTERVAL;
+            let mut retry_port_collision = false;
+
+            while overall_start.elapsed() < STARTUP_TIMEOUT {
+                // Check if child exited prematurely
+                let exited_status = {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(ref mut child) = state.child {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                state.child = None;
+                                Some(status)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(exit_status) = exited_status {
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    let stderr_tail = {
+                        let guard = stderr_lines.lock().unwrap();
+                        guard.iter().cloned().collect::<Vec<_>>().join("\n")
+                    };
+
+                    if is_port_bind_collision(&stderr_tail) && attempt < MAX_START_ATTEMPTS {
+                        retry_port_collision = true;
+                        let _ = app.emit(
+                            "backend-startup-progress",
+                            StartupProgressPayload {
+                                stage: "init".to_string(),
+                                message: format!(
+                                    "Local port {} busy; retrying startup (attempt {}/{})...",
+                                    port,
+                                    attempt + 1,
+                                    MAX_START_ATTEMPTS
+                                ),
+                                elapsed_ms: overall_start.elapsed().as_millis() as u64,
+                            },
+                        );
+                        break;
+                    }
+
+                    let err_msg = format!(
+                        "Backend process terminated prematurely with status: {}",
+                        exit_status
+                    );
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        state.status = "error".to_string();
+                    }
+                    let details = if stderr_tail.trim().is_empty() {
+                        None
+                    } else {
+                        Some(stderr_tail)
+                    };
+                    let _ = app.emit(
+                        "backend-startup-error",
+                        StartupErrorPayload {
+                            error: err_msg.clone(),
+                            details,
+                        },
+                    );
+                    return Err(err_msg);
+                }
+
+                let elapsed_ms = overall_start.elapsed().as_millis() as u64;
+
+                let (stage, msg) = if elapsed_ms < 3000 {
+                    ("database", "Initializing SQLite database & WAL journal...")
+                } else if elapsed_ms < 10000 {
+                    ("storage", "Loading storage & vector stores...")
+                } else {
+                    ("providers", "Loading AI runtime & hardware capabilities...")
+                };
+
+                if last_stage_emitted != stage {
+                    last_stage_emitted = stage.to_string();
+                    let _ = app.emit(
+                        "backend-startup-progress",
+                        StartupProgressPayload {
+                            stage: stage.to_string(),
+                            message: msg.to_string(),
+                            elapsed_ms,
+                        },
+                    );
+                }
+
+                let mut ready = false;
+                let mut port_hijacked = false;
+
+                if let Ok(resp) = client.get(&health_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(health) = resp.json::<HealthResponse>().await {
+                            let health_ok = matches!(
+                                health.status.as_deref(),
+                                Some("ok") | Some("healthy")
+                            );
+                            let startup_ready =
+                                health.startup_status.as_deref() == Some("ready");
+
+                            if health_ok && startup_ready {
+                                // Confirm this listener holds our newly minted IPC token.
+                                match client
+                                    .get(&info_url)
+                                    .header("X-Quantiva-Token", &ipc_token)
+                                    .send()
+                                    .await
+                                {
+                                    Ok(info_resp) if info_resp.status().is_success() => {
+                                        ready = true;
+                                    }
+                                    Ok(info_resp)
+                                        if info_resp.status()
+                                            == reqwest::StatusCode::UNAUTHORIZED =>
+                                    {
+                                        port_hijacked = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if port_hijacked && attempt < MAX_START_ATTEMPTS {
+                    self.shutdown_sync();
+                    retry_port_collision = true;
+                    break;
+                }
+
+                if ready {
                     let final_info = BackendConnectionInfo {
                         base_url: base_url.clone(),
                         ipc_token: ipc_token.clone(),
@@ -243,21 +382,30 @@ impl BackendManager {
                         StartupProgressPayload {
                             stage: "ready".to_string(),
                             message: "Quantiva backend initialized successfully".to_string(),
-                            elapsed_ms: start_time.elapsed().as_millis() as u64,
+                            elapsed_ms: overall_start.elapsed().as_millis() as u64,
                         },
                     );
 
                     let _ = app.emit("backend-ready", &final_info);
                     return Ok(final_info);
                 }
-                _ => {
-                    tokio::time::sleep(poll_interval).await;
-                }
+
+                tokio::time::sleep(poll_delay).await;
+                poll_delay = std::cmp::min(MAX_POLL_INTERVAL, poll_delay * 2);
+            }
+
+            if !retry_port_collision {
+                break;
             }
         }
 
-        // Timeout reached
-        let timeout_err = "Backend health check timed out after 30 seconds".to_string();
+        // Timeout or retries exhausted — clean up any lingering child process.
+        self.shutdown_sync();
+
+        let timeout_err = format!(
+            "Backend health check timed out after {} seconds",
+            STARTUP_TIMEOUT.as_secs()
+        );
         {
             let mut state = self.state.lock().unwrap();
             state.status = "error".to_string();
@@ -267,7 +415,7 @@ impl BackendManager {
             "backend-startup-error",
             StartupErrorPayload {
                 error: timeout_err.clone(),
-                details: Some("Ensure port is free and dependencies are available".to_string()),
+                details: Some("Ensure dependencies are available and check logs.".to_string()),
             },
         );
 
@@ -340,11 +488,22 @@ impl BackendManager {
             }
         }
 
+        state.port = 0;
+        state.base_url.clear();
+        state.ipc_token.clear();
         state.status = "stopped".to_string();
     }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+fn is_port_bind_collision(stderr_text: &str) -> bool {
+    let lower = stderr_text.to_lowercase();
+    lower.contains("address already in use")
+        || lower.contains("10048")
+        || lower.contains("eaddrinuse")
+        || lower.contains("error while attempting to bind on address")
+}
 
 pub fn allocate_ephemeral_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -379,6 +538,10 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
             let candidates = [
                 exe_dir.join("quantiva-backend.exe"),
                 exe_dir.join("quantiva-backend").join("quantiva-backend.exe"),
+                exe_dir
+                    .join("resources")
+                    .join("quantiva-backend")
+                    .join("quantiva-backend.exe"),
                 exe_dir.join("bin").join("quantiva-backend.exe"),
                 exe_dir.join("resources").join("quantiva-backend.exe"),
             ];
@@ -402,7 +565,7 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
         }
     }
 
-    // 4. Fallback in dev: run python run_desktop_backend.py
+    // 4. Fallback in dev: run project venv python (then system PATH python) + run_desktop_backend.py
     let py_scripts = [
         PathBuf::from("backend/run_desktop_backend.py"),
         PathBuf::from("../backend/run_desktop_backend.py"),
@@ -410,41 +573,114 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
     ];
     for script in py_scripts {
         if script.exists() {
-            let python_bin = if cfg!(windows) { "python" } else { "python3" };
-            return Ok((
-                PathBuf::from(python_bin),
-                vec![script.to_string_lossy().to_string()],
-            ));
+            let venv_candidates = if cfg!(windows) {
+                vec![
+                    PathBuf::from(".venv/Scripts/python.exe"),
+                    PathBuf::from("../.venv/Scripts/python.exe"),
+                    PathBuf::from("../../.venv/Scripts/python.exe"),
+                    PathBuf::from("../../../.venv/Scripts/python.exe"),
+                    PathBuf::from("backend/.venv/Scripts/python.exe"),
+                    PathBuf::from("../backend/.venv/Scripts/python.exe"),
+                ]
+            } else {
+                vec![
+                    PathBuf::from(".venv/bin/python"),
+                    PathBuf::from("../.venv/bin/python"),
+                    PathBuf::from("../../.venv/bin/python"),
+                    PathBuf::from("backend/.venv/bin/python"),
+                ]
+            };
+            let python_bin = venv_candidates
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+                .unwrap_or_else(|| {
+                    PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+                });
+            return Ok((python_bin, vec![script.to_string_lossy().to_string()]));
         }
     }
 
     Err("Could not locate quantiva-backend.exe or run_desktop_backend.py".to_string())
 }
 
-pub fn open_data_folder(subfolder: Option<String>) -> Result<(), String> {
-    let data_dir = if let Ok(val) = std::env::var("QUANTIVA_DATA_DIR") {
-        PathBuf::from(val)
-    } else if let Ok(val) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(val).join("Quantiva")
-    } else {
-        PathBuf::from(".").join("data")
-    };
-
-    let target = match subfolder.as_deref() {
-        Some("logs") => data_dir.join("logs"),
-        Some(s) if !s.trim().is_empty() => data_dir.join(s),
-        _ => data_dir,
-    };
-
-    if !target.exists() {
-        let _ = std::fs::create_dir_all(&target);
+pub fn resolve_quantiva_data_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("QUANTIVA_DATA_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
+    if let Ok(val) = std::env::var("LOCALAPPDATA") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Quantiva");
+        }
+    }
+    PathBuf::from(".").join("data")
+}
+
+pub fn resolve_allowed_data_folder(
+    data_dir: &Path,
+    subfolder: Option<&str>,
+) -> Result<PathBuf, String> {
+    let target = match subfolder {
+        None => data_dir.to_path_buf(),
+        Some("logs") => data_dir.join("logs"),
+        Some("backups") => data_dir.join("backups"),
+        Some(other) => {
+            return Err(format!(
+                "Invalid data subfolder '{}': only 'logs' and 'backups' are permitted.",
+                other
+            ));
+        }
+    };
+
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("Failed to create Quantiva data directory: {}", e))?;
+    }
+    if !target.exists() {
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("Failed to create target directory: {}", e))?;
+    }
+
+    let canonical_data_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("Failed to resolve Quantiva data directory: {}", e))?;
+    let canonical_target = std::fs::canonicalize(&target)
+        .map_err(|e| format!("Failed to resolve target directory: {}", e))?;
+
+    if !canonical_target.starts_with(&canonical_data_dir) || !canonical_target.is_dir() {
+        return Err(
+            "Target directory escapes the Quantiva data directory or is not a directory."
+                .to_string(),
+        );
+    }
+
+    Ok(canonical_target)
+}
+
+#[cfg(target_os = "windows")]
+fn format_explorer_path(canonical_target: &Path) -> String {
+    let raw = canonical_target.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc_rest)
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+pub fn open_data_folder(subfolder: Option<String>) -> Result<(), String> {
+    let data_dir = resolve_quantiva_data_dir();
+    let canonical_target = resolve_allowed_data_folder(&data_dir, subfolder.as_deref())?;
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
-            .arg(&target)
+        let explorer_target = format_explorer_path(&canonical_target);
+        std::process::Command::new("explorer.exe")
+            .arg(&explorer_target)
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| format!("Failed to open Windows Explorer: {}", e))?;
@@ -453,10 +689,65 @@ pub fn open_data_folder(subfolder: Option<String>) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         std::process::Command::new("open")
-            .arg(&target)
+            .arg(&canonical_target)
             .spawn()
             .map_err(|e| format!("Failed to open file manager: {}", e))?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_data_folder_allowlist_and_traversal_blocked() {
+        let unique = format!("quantiva_sec04_test_{}", std::process::id());
+        let temp_root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&temp_root);
+
+        let root_ok = resolve_allowed_data_folder(&temp_root, None).expect("None should resolve root");
+        assert!(root_ok.is_dir());
+
+        let logs_ok = resolve_allowed_data_folder(&temp_root, Some("logs"))
+            .expect("logs subfolder should be allowed");
+        assert!(logs_ok.starts_with(&root_ok));
+        assert!(logs_ok.ends_with("logs"));
+        assert!(logs_ok.is_dir());
+
+        let backups_ok = resolve_allowed_data_folder(&temp_root, Some("backups"))
+            .expect("backups subfolder should be allowed");
+        assert!(backups_ok.starts_with(&root_ok));
+        assert!(backups_ok.ends_with("backups"));
+        assert!(backups_ok.is_dir());
+
+        for bad in [
+            "",
+            "../",
+            "..\\Windows",
+            "../../System32",
+            "C:\\Windows",
+            "logs/../../etc",
+            "database",
+            "security",
+        ] {
+            assert!(
+                resolve_allowed_data_folder(&temp_root, Some(bad)).is_err(),
+                "expected error for disallowed subfolder '{}'",
+                bad
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn port_bind_collision_detection() {
+        assert!(is_port_bind_collision(
+            "ERROR: [Errno 10048] error while attempting to bind on address ('127.0.0.1', 50000)"
+        ));
+        assert!(is_port_bind_collision("OSError: [Errno 98] Address already in use"));
+        assert!(!is_port_bind_collision("ImportError: No module named foo"));
+    }
 }

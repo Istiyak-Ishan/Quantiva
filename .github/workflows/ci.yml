@@ -101,7 +101,12 @@ jobs:
 
       - name: Check Rust Tauri shell
         working-directory: src-tauri
-        run: cargo check
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ../backend/dist/quantiva-backend | Out-Null
+          cargo check
+        # Release signing & updater secrets are injected only in release workflows:
+        # WINDOWS_CERT_THUMBPRINT / TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
   # ── Security & Secret Scanning ────────────────────────────────────────────
   security:

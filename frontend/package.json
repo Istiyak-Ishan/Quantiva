@@ -1,37 +1,38 @@
 {
   "name": "frontend",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && node scripts/sync-static-rsc.mjs",
+    "build:web": "next build",
+    "build:desktop": "node scripts/build-desktop.mjs",
     "start": "node scripts/start-production.mjs",
     "lint": "eslint",
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "axios": "^1.20.0",
+    "axios": "^1.21.1",
     "clsx": "^2.1.1",
-    "lucide-react": "^1.51.0",
-    "next": "16.4.5",
-    "react": "19.2.8",
-    "react-dom": "19.2.8",
+    "lucide-react": "^1.84.0",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "react-dropzone": "^19.3.0",
     "react-markdown": "^10.1.0",
-    "recharts": "^3.10.1",
     "remark-gfm": "^4.0.1",
-    "tailwind-merge": "^3.7.0",
+    "tailwind-merge": "^3.7.1",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
-    "@tailwindcss/postcss": "^4",
+    "@playwright/test": "^1.65.1",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.4.5",
-    "tailwindcss": "^4",
+    "eslint-config-next": "16.4.6",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5"
   }
 }

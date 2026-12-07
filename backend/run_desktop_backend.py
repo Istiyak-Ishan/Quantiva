@@ -91,12 +91,16 @@ def _parent_pid_watchdog(parent_pid: int, check_interval: float = 3.0) -> None:
             logger.warning(
                 "Parent process %d exited — shutting down backend.", parent_pid
             )
-            # Send SIGINT to ourselves so Uvicorn shuts down gracefully.
-            if sys.platform == "win32":
-                # On Windows os.kill with SIGINT sends CTRL_C_EVENT.
-                os.kill(os.getpid(), signal.CTRL_C_EVENT)
-            else:
-                os.kill(os.getpid(), signal.SIGINT)
+            from app.api.routes.system import request_graceful_shutdown  # noqa: PLC0415
+
+            if not request_graceful_shutdown():
+                logger.warning(
+                    "Server reference unavailable during watchdog exit; forcing shutdown."
+                )
+                if sys.platform != "win32":
+                    os.kill(os.getpid(), signal.SIGINT)
+                else:
+                    os._exit(0)
             break
 
 
@@ -127,12 +131,51 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _maybe_dispatch_sandbox_worker(argv: list[str] | None = None) -> int | None:
+    """Dispatch cleanly to the isolated Python sandbox worker before heavy app imports."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "--sandbox-worker" not in args:
+        return None
+
+    import importlib.util  # noqa: PLC0415
+
+    if False:  # Keep PyInstaller's static analyzer aware of the worker module.
+        import app.security._sandbox_worker  # noqa: F401, PLC0415
+
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    worker_file = base_dir / "app" / "security" / "_sandbox_worker.py"
+    remaining = [arg for arg in args if arg != "--sandbox-worker"]
+
+    if worker_file.is_file():
+        spec = importlib.util.spec_from_file_location("_quantiva_sandbox_worker", worker_file)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return int(module.main(remaining) or 0)
+
+    if not getattr(sys, "frozen", False):
+        backend_dir = str(Path(__file__).resolve().parent)
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+    from app.security._sandbox_worker import main as sandbox_worker_main  # noqa: PLC0415
+
+    return int(sandbox_worker_main(remaining) or 0)
+
+
 def main() -> None:
+    worker_exit_code = _maybe_dispatch_sandbox_worker()
+    if worker_exit_code is not None:
+        raise SystemExit(worker_exit_code)
+
     _ensure_stdio()
     args = _parse_args()
 
+    token = args.token.strip()
+    if not token:
+        raise SystemExit("ERROR: --token must be a non-empty IPC secret.")
+
     # Inject IPC token BEFORE importing app (settings read env at import).
-    os.environ["QUANTIVA_IPC_TOKEN"] = args.token
+    os.environ["QUANTIVA_IPC_TOKEN"] = token
 
     # Resolve data directory for log location.
     from app.config import settings  # noqa: PLC0415
@@ -142,17 +185,11 @@ def main() -> None:
     logger = logging.getLogger("quantiva.entrypoint")
     logger.info("Starting Quantiva desktop backend (port=%d)", args.port)
 
-    # Start parent-PID watchdog daemon thread.
-    if args.parent_pid is not None:
-        watcher = threading.Thread(
-            target=_parent_pid_watchdog,
-            args=(args.parent_pid,),
-            daemon=True,
-            name="parent-pid-watchdog",
-        )
-        watcher.start()
-
     # Import app AFTER env setup.
+    from app.api.routes.system import (  # noqa: PLC0415
+        register_server,
+        register_shutdown_callback,
+    )
     from app.main import app  # noqa: PLC0415
 
     import uvicorn  # noqa: PLC0415
@@ -168,19 +205,34 @@ def main() -> None:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
 
-    # Print the connection info line that Tauri's `Command` sidecar reads.
-    # Flush immediately so the Tauri process sees it before any log noise.
-    connection_line = f"QUANTIVA_BACKEND_READY port={port}"
-    print(connection_line, flush=True)
-    logger.info(connection_line)
-
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host="127.0.0.1",
         port=port,
         workers=1,
         log_config=None,  # We manage our own logging.
     )
+    server = uvicorn.Server(config)
+    register_server(server)
+    register_shutdown_callback(lambda: setattr(server, "should_exit", True))
+
+    # Start parent-PID watchdog daemon thread after server registration.
+    if args.parent_pid is not None:
+        watcher = threading.Thread(
+            target=_parent_pid_watchdog,
+            args=(args.parent_pid,),
+            daemon=True,
+            name="parent-pid-watchdog",
+        )
+        watcher.start()
+
+    # Print the connection info line that Tauri's `Command` sidecar reads.
+    # Flush immediately so the Tauri process sees it before any log noise.
+    connection_line = f"QUANTIVA_BACKEND_READY port={port}"
+    print(connection_line, flush=True)
+    logger.info(connection_line)
+
+    server.run()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-﻿"""
+"""
 app/providers/embeddings/ollama.py
 ──────────────────────────────────────────────────────────────────────────────
 Local Ollama text-embedding provider adapter.
@@ -103,6 +103,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
             self._client = httpx.AsyncClient(
                 transport=self._transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
         return self._client

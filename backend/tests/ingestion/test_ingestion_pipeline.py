@@ -13,6 +13,7 @@ Coverage:
 from __future__ import annotations
 
 import io
+import os
 import re
 import sys
 from pathlib import Path
@@ -629,3 +630,157 @@ class TestChunkBoundariesAndRemainingFormats:
         assert len(result.blocks) == 1
         assert result.blocks[0].page_number == 1
         assert "Second paragraph" in result.blocks[0].text
+
+
+class TestFrozenPortableTesseract:
+    def test_frozen_meipass_tesseract_sets_cmd_and_tessdata_prefix(self, tmp_path, monkeypatch):
+        tess_dir = tmp_path / "_internal" / "tesseract"
+        tessdata_dir = tess_dir / "tessdata"
+        tessdata_dir.mkdir(parents=True)
+        tess_exe = tess_dir / "tesseract.exe"
+        tess_exe.write_bytes(b"stub-exe")
+
+        fake_exe = tmp_path / "quantiva-backend.exe"
+        fake_exe.write_bytes(b"stub-backend")
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_internal"), raising=False)
+        monkeypatch.setattr(sys, "executable", str(fake_exe))
+        monkeypatch.delenv("QUANTIVA_TESSERACT_CMD", raising=False)
+        monkeypatch.delenv("TESSERACT_CMD", raising=False)
+        monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+        service = OCRService(enabled=True)
+        status = service.get_status()
+        assert status["ocr_available"] is True
+        assert status["tesseract_path"] == str(tess_exe)
+        assert status["tessdata_dir"] == str(tessdata_dir)
+
+        import pytesseract
+
+        monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
+        configured = service._configure_pytesseract()
+        assert configured is pytesseract
+        assert pytesseract.pytesseract.tesseract_cmd == str(tess_exe)
+        assert os.environ["TESSDATA_PREFIX"] == str(tessdata_dir)
+
+    def test_missing_tesseract_status_reports_ocr_available_false(self, monkeypatch):
+        result = extract_document(
+            build_scanned_pdf(),
+            file_name="scan.pdf",
+            mime_type="application/pdf",
+        )
+        monkeypatch.setattr(OCRService, "_locate_tesseract", lambda self: None)
+        service = OCRService(enabled=True)
+        status = service.get_status()
+        assert status["ocr_available"] is False
+        assert "not found" in status["message"]
+
+        service.apply(b"fake-pdf-bytes", result)
+        assert result.metadata["ocr"]["ocr_available"] is False
+        assert result.metadata["ocr"]["status"] == "unavailable"
+        assert "message" in result.metadata["ocr"]
+
+
+class TestStructurePreservingChunkerGroundTruth:
+    def test_wide_table_rows_are_never_sliced_mid_number_or_headerless(self):
+        wide_table = (
+            "| Entity Name | Reporting Period | Total Assets (BDT) | Net Profit After Tax (BDT) | EPS |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| National Bank PLC Consolidated | Q3 2026 Un-audited | 510,728,349,242 | (30,167,723,114) | (9.37) |\n"
+            "| NBL Securities Ltd. Subsidiary | Q3 2026 Un-audited | 85,000,000 | 12,450,000 | 1.45 |\n"
+        )
+        chunks = chunk_blocks(
+            [ExtractedBlock(text=wide_table, block_type="table", page_number=12)],
+            document_id="doc-wide",
+            knowledge_base_id="kb-wide",
+            source_file="q3_2026.pdf",
+            chunk_size=140,
+        )
+        assert len(chunks) == 2
+        for chunk in chunks:
+            assert chunk["is_table"] is True
+            lines = chunk["content"].splitlines()
+            assert lines[0].startswith("| Entity Name |")
+            assert lines[1].startswith("| --- |")
+        assert "510,728,349,242" in chunks[0]["content"]
+        assert "(30,167,723,114)" in chunks[0]["content"]
+        assert "(9.37)" in chunks[0]["content"]
+        assert "NBL Securities Ltd. Subsidiary" in chunks[1]["content"]
+
+    def test_table_caption_and_heading_stay_bound_to_table(self):
+        blocks = [
+            ExtractedBlock(
+                text="## 3.2 Related Party Loans",
+                block_type="text",
+                page_number=13,
+                section_path="3. Disclosures > 3.2 Related Party Loans",
+                section_title="3.2 Related Party Loans",
+                metadata={"heading_level": 2},
+            ),
+            ExtractedBlock(
+                text="| Subsidiary | Type | Amount |\n| --- | --- | --- |\n| NBL Securities Ltd. | Loan | 85.00 |",
+                block_type="table",
+                page_number=13,
+                section_path="3. Disclosures > 3.2 Related Party Loans",
+                section_title="3.2 Related Party Loans",
+            ),
+        ]
+        chunks = chunk_blocks(
+            blocks,
+            document_id="doc-cap",
+            knowledge_base_id="kb-cap",
+            source_file="report.md",
+            chunk_size=512,
+        )
+        assert len(chunks) == 1
+        assert chunks[0]["is_table"] is True
+        assert "3.2 Related Party Loans" in chunks[0]["content"]
+        assert "NBL Securities Ltd." in chunks[0]["content"]
+        assert "85.00" in chunks[0]["content"]
+
+    def test_prose_splits_on_sentence_boundaries_and_preserves_section_context(self):
+        long_prose = (
+            "Revenue reached $42.5 million in Q3 2026 due to strong enterprise adoption. "
+            "Operating expenses declined by 5.2% compared to Q2 2026 across all regions. "
+            "Gross margin expanded to 71.4% after local-first infrastructure savings took effect. "
+            "Cash reserves stood at $18.9 million at period close with zero long-term debt."
+        )
+        chunks = chunk_blocks(
+            [
+                ExtractedBlock(
+                    text=long_prose,
+                    block_type="text",
+                    page_number=4,
+                    section_title="Q3 2026 Financial Highlights",
+                )
+            ],
+            document_id="doc-prose",
+            knowledge_base_id="kb-prose",
+            source_file="earnings.pdf",
+            chunk_size=180,
+            chunk_overlap=80,
+        )
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            assert "[Section: Q3 2026 Financial Highlights]" in chunk["content"]
+            assert not chunk["content"].rstrip().endswith("$42.")
+            assert not chunk["content"].rstrip().endswith("5.")
+
+    def test_cleaner_does_not_delete_headings_matching_table_text_on_other_pages(self):
+        blocks = [
+            ExtractedBlock(
+                text="| Metric | Description |\n| --- | --- |\n| Revenue | Total revenue for fiscal year 2026 grew 20% |",
+                block_type="table",
+                page_number=1,
+            ),
+            ExtractedBlock(
+                text="Total revenue for fiscal year 2026",
+                block_type="text",
+                page_number=5,
+            ),
+        ]
+        cleaned = clean_blocks(blocks)
+        assert len(cleaned) == 2
+        assert any(b.page_number == 5 and b.block_type == "text" for b in cleaned)
+

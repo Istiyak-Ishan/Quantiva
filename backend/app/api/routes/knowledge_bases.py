@@ -182,10 +182,12 @@ async def export_knowledge_base(
         zf.writestr("manifest.json", json.dumps(manifest_data, indent=2, default=str))
 
         # Write original files
+        from app.storage.file_store import sanitize_filename
+
         for doc in docs:
             try:
                 file_bytes = service.file_store.read_original(kb_id, doc.id, doc.filename)
-                zf.writestr(f"files/{doc.id}_{doc.filename}", file_bytes)
+                zf.writestr(f"files/{doc.id}_{sanitize_filename(doc.filename)}", file_bytes)
             except Exception as exc:
                 logger.warning("Could not read original file for doc %s during export: %s", doc.id, exc)
 
@@ -205,63 +207,36 @@ async def import_knowledge_base(
     file: UploadFile = File(...),
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
 ) -> dict[str, Any]:
-    """Import a knowledge base package from a ZIP archive."""
-    contents = await file.read()
-    if not zipfile.is_zipfile(io.BytesIO(contents)):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is not a valid ZIP archive.")
+    """Import a knowledge base package from a ZIP archive using hardened streaming validation."""
+    from app.core.kb_archive import (
+        KBArchivePayloadTooLargeError,
+        KBArchiveValidationError,
+        import_archive_package_async,
+        stream_upload_to_tempfile,
+    )
 
+    temp_archive = None
     try:
-        with zipfile.ZipFile(io.BytesIO(contents), "r") as zf:
-            if "manifest.json" not in zf.namelist():
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid package: manifest.json missing.")
-
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            kb_data = manifest.get("knowledge_base", {})
-            base_name = kb_data.get("name", "Imported Knowledge Base")
-            target_name = f"{base_name} (Imported)"
-
-            # Ensure unique name
-            existing_names = {s.name for s in service.list_knowledge_bases()}
-            candidate_name = target_name
-            counter = 1
-            while candidate_name in existing_names:
-                candidate_name = f"{target_name} {counter}"
-                counter += 1
-
-            new_kb = await service.create_knowledge_base(
-                name=candidate_name,
-                description=kb_data.get("description"),
-                embedding_config_id=kb_data.get("embedding_config_id"),
-                retrieval_config_id=kb_data.get("retrieval_config_id"),
-            )
-
-            # Restore documents
-            restored_docs = 0
-            for doc_item in manifest.get("documents", []):
-                doc_id = doc_item.get("id")
-                filename = doc_item.get("filename", "document.bin")
-                file_key = f"files/{doc_id}_{filename}"
-                if file_key in zf.namelist():
-                    doc_bytes = zf.read(file_key)
-                    try:
-                        await service.upload_document(
-                            knowledge_base_id=new_kb.id,
-                            file_content=doc_bytes,
-                            filename=filename,
-                            file_type=doc_item.get("file_type"),
-                            allow_overwrite=True,
-                            metadata_json=doc_item.get("metadata", {}),
-                        )
-                        restored_docs += 1
-                    except Exception as exc:
-                        logger.warning("Failed restoring document %s during KB import: %s", filename, exc)
-
-        details = await service.get_knowledge_base_details(new_kb.id)
-        result = details.to_dict()
-        result["restored_documents"] = restored_docs
-        return result
+        temp_archive = await stream_upload_to_tempfile(file)
+        return await import_archive_package_async(temp_archive, service=service)
+    except KBArchivePayloadTooLargeError as exc:
+        raise HTTPException(
+            status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
+            detail=str(exc),
+        ) from exc
+    except KBArchiveValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         if isinstance(exc, HTTPException):
             raise
         logger.exception("Error importing knowledge base: %s", exc)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to import knowledge base: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to import knowledge base: {exc}",
+        ) from exc
+    finally:
+        if temp_archive is not None:
+            temp_archive.unlink(missing_ok=True)

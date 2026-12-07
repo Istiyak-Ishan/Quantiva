@@ -129,16 +129,21 @@ class ControlledAgentTools:
         sandbox: LocalPythonSandbox | None = None,
         table_extractor: ToolHandler | None = None,
         knowledge_base_id: str | None = None,
+        enable_python_sandbox: bool = True,
+        enable_data_analyst: bool = True,
     ) -> None:
         self.retrieval_pipeline = retrieval_pipeline
         self.sandbox = sandbox or LocalPythonSandbox()
         self.table_extractor = table_extractor
-        self.knowledge_base_id = knowledge_base_id
+        self.knowledge_base_id = (
+            str(knowledge_base_id).strip() if knowledge_base_id else None
+        )
+        self.enable_python_sandbox = bool(enable_python_sandbox)
+        self.enable_data_analyst = bool(enable_data_analyst)
 
     async def search_knowledge_base(
         self,
         query: str,
-        knowledge_base_id: str | None = None,
         document_ids: list[str] | None = None,
         top_k: int | None = None,
     ) -> dict[str, Any]:
@@ -149,7 +154,7 @@ class ControlledAgentTools:
             filters["document_ids"] = [str(value) for value in document_ids]
         result = await self.retrieval_pipeline.retrieve(
             query,
-            knowledge_base_id=knowledge_base_id or self.knowledge_base_id,
+            knowledge_base_id=self.knowledge_base_id,
             filters=filters or None,
         )
         chunks = result.chunks[:top_k] if top_k else result.chunks
@@ -170,7 +175,6 @@ class ControlledAgentTools:
         self,
         query: str,
         document_ids: list[str],
-        knowledge_base_id: str | None = None,
         top_k_per_document: int = 4,
     ) -> dict[str, Any]:
         if len(document_ids) < 2:
@@ -182,7 +186,6 @@ class ControlledAgentTools:
         for document_id in document_ids:
             result = await self.search_knowledge_base(
                 query,
-                knowledge_base_id=knowledge_base_id,
                 document_ids=[document_id],
                 top_k=top_k_per_document,
             )
@@ -217,7 +220,6 @@ class ControlledAgentTools:
                     **object_schema,
                     "properties": {
                         "query": {"type": "string"},
-                        "knowledge_base_id": {"type": "string"},
                         "document_ids": {"type": "array", "items": {"type": "string"}},
                         "top_k": {"type": "integer", "minimum": 1, "maximum": 25},
                     },
@@ -237,37 +239,42 @@ class ControlledAgentTools:
                             "items": {"type": "string"},
                             "minItems": 2,
                         },
-                        "knowledge_base_id": {"type": "string"},
                         "top_k_per_document": {"type": "integer", "minimum": 1, "maximum": 10},
                     },
                     "required": ["query", "document_ids"],
                 },
                 self.compare_documents,
             ),
-            AgentTool.create(
-                "extract_document_tables",
-                "Extract structured tables from a document for numerical analysis.",
-                {
-                    **object_schema,
-                    "properties": {
-                        "document_id": {"type": "string"},
-                        "table_indices": {"type": "array", "items": {"type": "integer"}},
-                    },
-                    "required": ["document_id"],
-                },
-                self.extract_document_tables,
-            ),
-            AgentTool.create(
-                "run_python_analysis",
-                "Run deterministic Python calculations in the local restricted sandbox.",
-                {
-                    **object_schema,
-                    "properties": {"code": {"type": "string"}},
-                    "required": ["code"],
-                },
-                self.run_python_analysis,
-            ),
         ]
+        if self.enable_data_analyst:
+            tools.append(
+                AgentTool.create(
+                    "extract_document_tables",
+                    "Extract structured tables from a document for numerical analysis.",
+                    {
+                        **object_schema,
+                        "properties": {
+                            "document_id": {"type": "string"},
+                            "table_indices": {"type": "array", "items": {"type": "integer"}},
+                        },
+                        "required": ["document_id"],
+                    },
+                    self.extract_document_tables,
+                )
+            )
+        if self.enable_python_sandbox:
+            tools.append(
+                AgentTool.create(
+                    "run_python_analysis",
+                    "Run deterministic Python calculations in the local restricted sandbox.",
+                    {
+                        **object_schema,
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                    },
+                    self.run_python_analysis,
+                )
+            )
         return AgentToolRegistry(tools)
 
 

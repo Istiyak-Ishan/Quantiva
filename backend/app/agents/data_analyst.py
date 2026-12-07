@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 from app.agents.reasoning import ReActAgent
 from app.agents.tools import AgentTool, AgentToolRegistry, ControlledAgentTools
+from app.core.prompts import SystemPrompts
 from app.providers.interfaces.llm import LLMProvider
 from app.providers.interfaces.types import GenerationConfig
 from app.retrieval.pipeline import RetrievalPipeline
@@ -18,14 +19,7 @@ class DataAnalystAgent(ReActAgent):
     delegates to :class:`LocalPythonSandbox`.
     """
 
-    SYSTEM_PROMPT = (
-        "You are Quantiva Data Analyst. Inspect spreadsheet and document table "
-        "evidence before calculating. Use extract_document_tables for structured "
-        "table data and run_python_analysis for every non-trivial calculation. "
-        "Use compare_documents for cross-document comparisons. Never guess a "
-        "number, never execute code outside the provided sandbox, and cite the "
-        "source chunks supporting each conclusion."
-    )
+    SYSTEM_PROMPT = SystemPrompts.DATA_ANALYST
 
     def __init__(
         self,
@@ -38,6 +32,7 @@ class DataAnalystAgent(ReActAgent):
         tools: AgentToolRegistry | Sequence[AgentTool] | None = None,
         max_iterations: int = 5,
         generation_config: GenerationConfig | None = None,
+        synthesize_on_limit: bool = False,
     ) -> None:
         self.controlled_tools = ControlledAgentTools(
             retrieval_pipeline=retrieval_pipeline,
@@ -52,6 +47,7 @@ class DataAnalystAgent(ReActAgent):
             system_prompt=self.SYSTEM_PROMPT,
             max_iterations=max_iterations,
             generation_config=generation_config,
+            synthesize_on_limit=synthesize_on_limit,
         )
 
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.agents.tools import AgentTool, AgentToolRegistry
+from app.core.prompts import SystemPrompts
 from app.providers.interfaces.exceptions import CapabilityNotSupportedError
 from app.providers.interfaces.llm import LLMProvider
 from app.providers.interfaces.types import (
@@ -15,6 +16,7 @@ from app.providers.interfaces.types import (
     ChatRole,
     GenerationConfig,
     LLMResponse,
+    TokenUsage,
     ToolCallRequest,
     ToolCallResult,
 )
@@ -22,6 +24,23 @@ from app.providers.interfaces.types import (
 TokenCallback = Callable[[str], Awaitable[None] | None]
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _FINAL_RE = re.compile(r"Final\s+Answer\s*:\s*(.*)", re.IGNORECASE | re.DOTALL)
+
+
+def accumulate_usage(total: TokenUsage | None, delta: TokenUsage | None) -> TokenUsage | None:
+    """Sum token usage counts across multi-step LLM turns."""
+    if delta is None:
+        return total
+    if total is None:
+        return TokenUsage(
+            prompt_tokens=int(delta.prompt_tokens),
+            completion_tokens=int(delta.completion_tokens),
+            total_tokens=int(delta.total_tokens),
+        )
+    return TokenUsage(
+        prompt_tokens=int(total.prompt_tokens) + int(delta.prompt_tokens),
+        completion_tokens=int(total.completion_tokens) + int(delta.completion_tokens),
+        total_tokens=int(total.total_tokens) + int(delta.total_tokens),
+    )
 
 
 class AgentIterationLimitError(RuntimeError):
@@ -34,6 +53,7 @@ class AgentRunResult:
     tool_calls_made: int
     iterations: int
     used_native_tool_calling: bool
+    usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,11 +118,7 @@ def parse_react_response(text: str) -> ParsedReActResponse:
 class ReActAgent:
     """Multi-step agent using native tools when available and text ReAct otherwise."""
 
-    DEFAULT_SYSTEM_PROMPT = (
-        "You are Quantiva, a document reasoning agent. Decompose complex queries, "
-        "retrieve evidence, compare documents, and use calculation tools for "
-        "numerical synthesis. Never invent evidence or tool results."
-    )
+    DEFAULT_SYSTEM_PROMPT = SystemPrompts.REACT_AGENT
 
     def __init__(
         self,
@@ -117,6 +133,7 @@ class ReActAgent:
         system_prompt: str | None = None,
         max_iterations: int = 5,
         generation_config: GenerationConfig | None = None,
+        synthesize_on_limit: bool = False,
     ) -> None:
         if llm_provider is None:
             raise ValueError("An injected LLMProvider is required")
@@ -129,9 +146,42 @@ class ReActAgent:
             self.tools = AgentToolRegistry(tools)
         self.system_prompt = system_prompt or self.DEFAULT_SYSTEM_PROMPT
         self.max_iterations = int(max_iterations)
+        self.synthesize_on_limit = bool(synthesize_on_limit)
         self.generation_config = generation_config or GenerationConfig(
             temperature=0.0,
             max_tokens=4096,
+        )
+
+    async def _synthesize_after_limit(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tool_calls_made: int,
+        total_usage: TokenUsage | None,
+        used_native_tool_calling: bool,
+        on_token: TokenCallback | None,
+    ) -> AgentRunResult:
+        """Produce one final tool-free synthesis turn after exhausting max iterations."""
+        synth_messages = list(messages)
+        synth_messages.append(
+            ChatMessage(
+                ChatRole.USER,
+                SystemPrompts.ITERATION_LIMIT_SYNTHESIS,
+            )
+        )
+        response = await self._generate(
+            synth_messages,
+            native_tools=False,
+            on_token=on_token,
+        )
+        final_usage = accumulate_usage(total_usage, response.usage)
+        answer = parse_react_response(response.content).final_answer or response.content.strip()
+        return AgentRunResult(
+            answer=answer,
+            tool_calls_made=tool_calls_made,
+            iterations=self.max_iterations,
+            used_native_tool_calling=used_native_tool_calling,
+            usage=final_usage,
         )
 
     async def _emit(self, callback: TokenCallback | None, text: str) -> None:
@@ -216,13 +266,22 @@ class ReActAgent:
         messages.extend(history or ())
         messages.append(ChatMessage(ChatRole.USER, query.strip()))
         tool_calls_made = 0
+        total_usage: TokenUsage | None = None
 
         for iteration in range(1, self.max_iterations + 1):
+            # Buffer tokens per iteration so pre-tool-call planning/preamble text
+            # never leaks into the user-visible answer stream when tool_calls follow.
+            iteration_tokens: list[str] = []
+
+            async def _buffer_token(chunk_text: str) -> None:
+                iteration_tokens.append(chunk_text)
+
             response = await self._generate(
                 messages,
                 native_tools=True,
-                on_token=on_token,
+                on_token=_buffer_token if on_token is not None else None,
             )
+            total_usage = accumulate_usage(total_usage, response.usage)
             if response.tool_calls:
                 messages.append(
                     ChatMessage(
@@ -248,9 +307,22 @@ class ReActAgent:
                 continue
             answer = response.content.strip()
             if answer:
-                if on_token is not None and not self.llm_provider.get_capabilities().supports_streaming:
-                    await self._emit(on_token, answer)
-                return AgentRunResult(answer, tool_calls_made, iteration, True)
+                if on_token is not None:
+                    if iteration_tokens:
+                        for tok in iteration_tokens:
+                            await self._emit(on_token, tok)
+                    else:
+                        await self._emit(on_token, answer)
+                return AgentRunResult(answer, tool_calls_made, iteration, True, usage=total_usage)
+
+        if self.synthesize_on_limit and tool_calls_made > 0:
+            return await self._synthesize_after_limit(
+                messages,
+                tool_calls_made=tool_calls_made,
+                total_usage=total_usage,
+                used_native_tool_calling=True,
+                on_token=on_token,
+            )
 
         raise AgentIterationLimitError(
             f"Agent exceeded the configured maximum of {self.max_iterations} iterations"
@@ -265,15 +337,9 @@ class ReActAgent:
             }
             for definition in self.tools.definitions
         ]
-        return (
-            f"{self.system_prompt}\n\n"
-            "Native function calling is unavailable. Follow this protocol exactly.\n"
-            "To use one tool, output:\n"
-            'Thought: brief reason\nAction: {"tool":"tool_name","arguments":{...}}\n'
-            "After an Observation, either call another tool or output:\n"
-            "Final Answer: your evidence-grounded answer\n"
-            "Never invent an Observation. Call at most one tool per turn.\n"
-            f"Available tools (JSON): {json.dumps(schemas, sort_keys=True)}"
+        return SystemPrompts.build_text_react_prompt(
+            self.system_prompt,
+            json.dumps(schemas, sort_keys=True),
         )
 
     async def _run_text_react(
@@ -287,6 +353,7 @@ class ReActAgent:
         messages.extend(history or ())
         messages.append(ChatMessage(ChatRole.USER, query.strip()))
         tool_calls_made = 0
+        total_usage: TokenUsage | None = None
 
         for iteration in range(1, self.max_iterations + 1):
             response = await self._generate(
@@ -294,6 +361,7 @@ class ReActAgent:
                 native_tools=False,
                 on_token=None,  # do not expose private Thought/Action text
             )
+            total_usage = accumulate_usage(total_usage, response.usage)
             parsed = parse_react_response(response.content)
             if parsed.tool is not None:
                 tool_calls_made += 1
@@ -316,14 +384,24 @@ class ReActAgent:
                     tool_calls_made,
                     iteration,
                     False,
+                    usage=total_usage,
                 )
 
             messages.append(ChatMessage(ChatRole.ASSISTANT, response.content))
             messages.append(
                 ChatMessage(
                     ChatRole.USER,
-                    "Your response was empty or malformed. Use Action JSON or Final Answer.",
+                    SystemPrompts.MALFORMED_REACT_RECOVERY,
                 )
+            )
+
+        if self.synthesize_on_limit and tool_calls_made > 0:
+            return await self._synthesize_after_limit(
+                messages,
+                tool_calls_made=tool_calls_made,
+                total_usage=total_usage,
+                used_native_tool_calling=True,
+                on_token=on_token,
             )
 
         raise AgentIterationLimitError(
@@ -336,5 +414,6 @@ __all__ = [
     "AgentRunResult",
     "ParsedReActResponse",
     "ReActAgent",
+    "accumulate_usage",
     "parse_react_response",
 ]

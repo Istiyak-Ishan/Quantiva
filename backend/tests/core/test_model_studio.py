@@ -256,18 +256,18 @@ class TestPresetSeeding:
             assert local_llm.max_tokens == 4096
             assert local_llm.is_default is True
 
-            # 2. Cloud LLM (Gemini gemini-2.5-flash)
+            # 2. Cloud LLM (Gemini default)
             cloud_llm = session.scalar(
                 select(ModelConfiguration).where(ModelConfiguration.name == PRESET_CLOUD_LLM_NAME)
             )
             assert cloud_llm is not None
             assert cloud_llm.provider_type == "gemini"
-            assert cloud_llm.model_name == "gemini-2.5-flash"
+            assert cloud_llm.model_name == "gemini-3.5-flash-lite"
             assert cloud_llm.temperature == 0.2
             assert cloud_llm.max_tokens == 4096
             assert cloud_llm.is_default is False
 
-            # 3. Local Embedding (Sentence Transformers multilingual-e5-base)
+            # 3. Local Embedding (Sentence Transformers multilingual-e5-small 384d)
             local_embed = session.scalar(
                 select(EmbeddingConfiguration).where(
                     EmbeddingConfiguration.name == PRESET_LOCAL_EMBEDDING_NAME
@@ -275,8 +275,8 @@ class TestPresetSeeding:
             )
             assert local_embed is not None
             assert local_embed.provider_type == "sentence_transformers"
-            assert local_embed.model_name == "intfloat/multilingual-e5-base"
-            assert local_embed.dimensions == 768
+            assert local_embed.model_name == "intfloat/multilingual-e5-small"
+            assert local_embed.dimensions == 384
             assert local_embed.is_default is True
 
             # 4. Local Reranker (Cross Encoder inside RetrievalConfiguration)
@@ -453,6 +453,110 @@ class TestConfigurationCRUD:
         })
 
         assert registry.get_reranker_config().model == "cross-encoder/ms-marco-MiniLM-L-12-v2"
+
+    def test_retrieval_config_preserves_reranker_base_url_and_api_key(self, service_env):
+        service, _, creds, registry, _ = service_env
+
+        rc = service.create_retrieval_config({
+            "name": "Cohere Cloud Reranker",
+            "enable_reranking": True,
+            "reranker_provider": "cohere",
+            "reranker_model": "rerank-v3.5",
+            "reranker_base_url": "https://api.cohere.com/v1",
+            "reranker_api_key": "cohere-secret-key",
+            "final_top_k": 9,
+            "is_default": True,
+        })
+
+        assert rc.reranker_base_url == "https://api.cohere.com/v1"
+        assert rc.reranker_has_api_key is True
+        assert creds.get_api_key(rc.reranker_credential_key_id) == "cohere-secret-key"
+        assert registry.get_reranker_config().base_url == "https://api.cohere.com/v1"
+        assert registry.get_reranker_config().api_key == "cohere-secret-key"
+
+        # Updating unrelated retrieval field without api_key preserves base_url and secret
+        updated = service.update_retrieval_config(rc.id, {"final_top_k": 5})
+        assert updated.reranker_base_url == "https://api.cohere.com/v1"
+        assert updated.reranker_has_api_key is True
+        assert registry.get_reranker_config().top_k == 5
+        assert registry.get_reranker_config().base_url == "https://api.cohere.com/v1"
+        assert registry.get_reranker_config().api_key == "cohere-secret-key"
+
+    def test_hydrate_registry_seeds_presets_and_restores_credentials(self, tmp_path: Path):
+        data_dir = tmp_path / "restart-hydration"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        engine = create_sqlite_engine(data_dir)
+        initialize_database(engine)
+        factory = create_session_factory(engine)
+        creds = CredentialManager(service_name="QuantivaHydrationUnitTest", fallback_dir=data_dir / "creds")
+
+        # Session 1: Save custom default LLM, Embedding, and Retrieval/Reranker configs
+        registry_1 = ProviderRegistry()
+        service_1 = ModelStudioService(
+            session_factory=factory,
+            provider_registry=registry_1,
+            credential_manager=creds,
+        )
+        service_1.create_llm_config({
+            "name": "Custom Cloud LLM",
+            "provider_type": "openai",
+            "model_name": "gpt-4o",
+            "api_key": "sk-llm-persisted",
+            "temperature": 0.45,
+            "max_tokens": 2048,
+            "is_default": True,
+        })
+        service_1.create_embedding_config({
+            "name": "Custom Cloud Embedding",
+            "provider_type": "gemini",
+            "model_name": "gemini-embedding-001",
+            "dimensions": 768,
+            "api_key": "AIza-emb-persisted",
+            "is_default": True,
+        })
+        service_1.create_retrieval_config({
+            "name": "Custom Cloud Reranker",
+            "enable_reranking": True,
+            "reranker_provider": "cohere",
+            "reranker_model": "rerank-v3.5",
+            "reranker_base_url": "https://api.cohere.com/v1",
+            "reranker_api_key": "cohere-rerank-persisted",
+            "final_top_k": 11,
+            "is_default": True,
+        })
+
+        # Session 2: Simulate cold restart with fresh ProviderRegistry & ModelStudioService
+        registry_2 = ProviderRegistry()
+        creds_2 = CredentialManager(service_name="QuantivaHydrationUnitTest", fallback_dir=data_dir / "creds")
+        service_2 = ModelStudioService(
+            session_factory=factory,
+            provider_registry=registry_2,
+            credential_manager=creds_2,
+        )
+        service_2.hydrate_registry()
+
+        # Verify presets exist and defaults + decrypted keys are hydrated in registry_2
+        assert any(c.name == PRESET_LOCAL_LLM_NAME for c in service_2.list_llm_configs())
+        llm_cfg = registry_2.get_llm_config()
+        assert llm_cfg.provider == "openai"
+        assert llm_cfg.model == "gpt-4o"
+        assert llm_cfg.api_key == "sk-llm-persisted"
+        assert llm_cfg.temperature == 0.45
+        assert llm_cfg.max_tokens == 2048
+
+        emb_cfg = registry_2.get_embedding_config()
+        assert emb_cfg.provider == "gemini"
+        assert emb_cfg.model == "gemini-embedding-001"
+        assert emb_cfg.api_key == "AIza-emb-persisted"
+
+        rerank_cfg = registry_2.get_reranker_config()
+        assert rerank_cfg.provider == "cohere"
+        assert rerank_cfg.model == "rerank-v3.5"
+        assert rerank_cfg.base_url == "https://api.cohere.com/v1"
+        assert rerank_cfg.api_key == "cohere-rerank-persisted"
+        assert rerank_cfg.top_k == 11
+
+        engine.dispose()
 
 
 class TestLiveConnectionTesting:

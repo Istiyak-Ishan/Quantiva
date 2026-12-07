@@ -355,6 +355,11 @@ class LocalCache:
         key = self.make_query_key(knowledge_base_id, query, context_hash)
         self.set(key, result, ttl=ttl)
 
+    def clear_memory(self) -> None:
+        """Clear only the in-memory LRU without deleting persisted cache.db rows."""
+        with self._lock:
+            self._cache.clear()
+
 
 _global_cache_lock = threading.RLock()
 _global_cache: LocalCache | None = None
@@ -380,17 +385,30 @@ def get_local_cache(
     return _global_cache
 
 
-def reset_local_cache() -> None:
+def release_local_cache() -> None:
+    """Release the global LocalCache singleton without clearing persisted cache.db."""
+    global _global_cache
+    with _global_cache_lock:
+        if _global_cache is not None:
+            _global_cache.clear_memory()
+            _global_cache = None
+
+
+def reset_local_cache(*, clear_persistent: bool = True) -> None:
     """Reset the global LocalCache singleton (for test isolation)."""
     global _global_cache
     with _global_cache_lock:
         if _global_cache is not None:
-            _global_cache.clear()
+            if clear_persistent:
+                _global_cache.clear()
+            else:
+                _global_cache.clear_memory()
             _global_cache = None
 
 
 __all__ = [
     "LocalCache",
     "get_local_cache",
+    "release_local_cache",
     "reset_local_cache",
 ]

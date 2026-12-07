@@ -981,3 +981,140 @@ class TestErrorHandlingAndValidation:
         payload = {"event": "status", "data": {"stage": "retrieving"}}
         sse_str = format_sse(payload)
         assert sse_str == 'event: status\ndata: {"stage": "retrieving"}\n\n'
+
+    def test_orchestrator_applies_retrieval_config_settings(self):
+        """RAGOrchestrator passes active RetrievalConfiguration values into RetrievalPipeline."""
+        registry = ProviderRegistry()
+        registry.register_custom_reranker_factory("cross_encoder", lambda cfg: FakeReranker())
+        orchestrator = RAGOrchestrator(
+            provider_registry=registry,
+            vector_store=InMemoryVectorStore(),
+            sparse_index=InMemorySparseIndex(),
+            retrieval_config={
+                "search_mode": "dense_only",
+                "enable_reranking": False,
+                "rrf_k": 42,
+                "dense_weight": 0.75,
+                "sparse_weight": 0.25,
+                "dense_top_k": 12,
+                "sparse_top_k": 14,
+                "final_top_k": 4,
+            },
+        )
+        pipeline = orchestrator.get_retrieval_pipeline(knowledge_base_id="kb-cfg")
+        assert pipeline.mode == "dense_only"
+        assert pipeline._reranking.enabled is False
+        assert pipeline.rrf_k == 42
+        assert pipeline.dense_weight == pytest.approx(0.75)
+        assert pipeline.sparse_weight == pytest.approx(0.25)
+        assert pipeline.dense_top_k == 12
+        assert pipeline.sparse_top_k == 14
+        assert pipeline.final_top_k == 4
+
+    @pytest.mark.asyncio
+    async def test_agentic_stream_emits_cumulative_usage_and_resets_think_parser(self):
+        """Agentic stream aggregates multi-step TokenUsage and isolates think-tag state per turn."""
+        from app.agents.tools import AgentTool, AgentToolRegistry
+
+        class MultiStepAgentLLM(LLMProvider):
+            def __init__(self) -> None:
+                self.turn = 0
+
+            def provider_name(self) -> str:
+                return "mock"
+
+            def model_name(self) -> str:
+                return "mock-agent"
+
+            def get_capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    supports_streaming=True,
+                    supports_function_calling=True,
+                    supports_structured_output=False,
+                    supports_vision=False,
+                    supports_system_prompt=True,
+                    max_context_window=8192,
+                    is_local=True,
+                )
+
+            async def test_connection(self) -> ConnectionTestResult:
+                return ConnectionTestResult(True, "ok")
+
+            async def generate(self, messages, config=None, tools=None) -> LLMResponse:
+                raise AssertionError("stream should be called")
+
+            async def stream(self, messages, config=None, tools=None):
+                self.turn += 1
+                if self.turn == 1:
+                    yield LLMStreamChunk(delta_text="<think>unclosed internal thought before tool")
+                    yield LLMStreamChunk(
+                        delta_text="",
+                        tool_call_delta=ToolCallRequest(
+                            id="t1",
+                            name="search_knowledge_base",
+                            arguments={"query": "revenue"},
+                        ),
+                        is_final=True,
+                        usage=TokenUsage(12, 6, 18),
+                    )
+                else:
+                    yield LLMStreamChunk(delta_text="Q4 revenue was $50M [1].")
+                    yield LLMStreamChunk(
+                        delta_text="",
+                        is_final=True,
+                        usage=TokenUsage(18, 9, 27),
+                    )
+
+        registry = ProviderRegistry()
+        registry.register_custom_reranker_factory("cross_encoder", lambda cfg: FakeReranker())
+        orchestrator = RAGOrchestrator(
+            provider_registry=registry,
+            vector_store=InMemoryVectorStore(),
+            sparse_index=InMemorySparseIndex(),
+            llm_provider=MultiStepAgentLLM(),
+        )
+        tools = AgentToolRegistry(
+            [
+                AgentTool.create(
+                    "search_knowledge_base",
+                    "Search chunks",
+                    {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": False,
+                    },
+                    lambda query: {
+                        "success": True,
+                        "chunks": [
+                            {
+                                "chunk_id": "c-usage-1",
+                                "content": "Q4 revenue was $50M.",
+                                "score": 0.9,
+                                "metadata": {"source_file": "q4.txt", "page_number": 1},
+                            }
+                        ],
+                    },
+                )
+            ]
+        )
+        events = [
+            ev
+            async for ev in orchestrator.stream_query(
+                "What was Q4 revenue?",
+                mode="agentic",
+                knowledge_base_id="kb-usage",
+                agent_tools=tools,
+            )
+        ]
+        token_text = "".join(
+            ev["data"]["text"] for ev in events if ev.get("event") == "token_delta"
+        )
+        assert "Q4 revenue was $50M [1]." in token_text
+        assert "unclosed internal thought" not in token_text
+        done_ev = next(ev for ev in events if ev.get("event") == "done")
+        assert done_ev["data"]["usage"] == {
+            "prompt_tokens": 30,
+            "completion_tokens": 15,
+            "total_tokens": 45,
+        }

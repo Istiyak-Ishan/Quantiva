@@ -43,7 +43,11 @@ from app.jobs.indexing import submit_knowledge_base_reindex_job
 from app.jobs.ingestion import submit_document_ingestion_job
 from app.jobs.manager import LocalJobManager, TERMINAL_STATUSES, get_local_job_manager
 from app.providers.interfaces.exceptions import EmbeddingDimensionMismatchError
-from app.storage.database import SessionLocal
+from app.storage.database import (
+    SessionLocal,
+    reconcile_knowledge_base_counters,
+    write_session_scope,
+)
 from app.storage.file_store import LocalFileStore, StoredFile, sanitize_filename
 from app.storage.interfaces import SearchHit
 from app.storage.models import (
@@ -192,6 +196,16 @@ class KnowledgeBaseService:
         except RuntimeError:
             return None
 
+    @staticmethod
+    def _resolve_collection_name(session: Session, knowledge_base_id: str) -> str:
+        """Resolve the active vector collection from IndexMetadata with fallback."""
+        index_meta = session.scalar(
+            select(IndexMetadata).where(IndexMetadata.knowledge_base_id == knowledge_base_id)
+        )
+        if index_meta is not None and index_meta.vector_collection_name:
+            return index_meta.vector_collection_name
+        return collection_name_for_knowledge_base(knowledge_base_id)
+
     # ── Knowledge Base Lifecycle ──────────────────────────────────────────────
 
     async def create_knowledge_base(
@@ -207,82 +221,88 @@ class KnowledgeBaseService:
         if not name_clean:
             raise ValueError("Knowledge base name cannot be empty")
 
-        with self.session_factory() as session:
-            # Check name uniqueness
-            existing = session.scalar(
-                select(KnowledgeBase).where(KnowledgeBase.name == name_clean)
-            )
-            if existing is not None:
-                raise ValueError(f"KnowledgeBase with name '{name_clean}' already exists.")
-
-            # Resolve Embedding Configuration
-            if embedding_config_id:
-                emb_config = session.get(EmbeddingConfiguration, embedding_config_id)
-                if emb_config is None:
-                    raise KeyError(f"EmbeddingConfiguration not found: {embedding_config_id}")
-            else:
-                emb_config = session.scalar(
-                    select(EmbeddingConfiguration).where(EmbeddingConfiguration.is_default == True)
+        def _create_records() -> tuple[KnowledgeBase, IndexMetadata, str, int]:
+            with write_session_scope(self.session_factory) as session:
+                # Check name uniqueness
+                existing = session.scalar(
+                    select(KnowledgeBase).where(KnowledgeBase.name == name_clean)
                 )
-                if emb_config is None:
-                    emb_config = session.scalar(select(EmbeddingConfiguration))
-                if emb_config is None:
-                    raise ValueError(
-                        "No EmbeddingConfiguration found in system. Please configure an embedding model first."
+                if existing is not None:
+                    raise ValueError(f"KnowledgeBase with name '{name_clean}' already exists.")
+
+                # Resolve Embedding Configuration
+                if embedding_config_id:
+                    emb_config = session.get(EmbeddingConfiguration, embedding_config_id)
+                    if emb_config is None:
+                        raise KeyError(f"EmbeddingConfiguration not found: {embedding_config_id}")
+                else:
+                    emb_config = session.scalar(
+                        select(EmbeddingConfiguration).where(EmbeddingConfiguration.is_default == True)
                     )
+                    if emb_config is None:
+                        emb_config = session.scalar(select(EmbeddingConfiguration))
+                    if emb_config is None:
+                        raise ValueError(
+                            "No EmbeddingConfiguration found in system. Please configure an embedding model first."
+                        )
 
-            # Resolve Retrieval Configuration
-            if retrieval_config_id:
-                ret_config = session.get(RetrievalConfiguration, retrieval_config_id)
-                if ret_config is None:
-                    raise KeyError(f"RetrievalConfiguration not found: {retrieval_config_id}")
-            else:
-                ret_config = session.scalar(
-                    select(RetrievalConfiguration).where(RetrievalConfiguration.is_default == True)
+                # Resolve Retrieval Configuration
+                if retrieval_config_id:
+                    ret_config = session.get(RetrievalConfiguration, retrieval_config_id)
+                    if ret_config is None:
+                        raise KeyError(f"RetrievalConfiguration not found: {retrieval_config_id}")
+                else:
+                    ret_config = session.scalar(
+                        select(RetrievalConfiguration).where(RetrievalConfiguration.is_default == True)
+                    )
+                    if ret_config is None:
+                        ret_config = session.scalar(select(RetrievalConfiguration))
+
+                kb_id = str(uuid.uuid4())
+                collection_name = collection_name_for_knowledge_base(kb_id)
+                dimensions = int(emb_config.dimensions)
+
+                kb = KnowledgeBase(
+                    id=kb_id,
+                    name=name_clean,
+                    description=description.strip() if description else None,
+                    embedding_config_id=emb_config.id,
+                    retrieval_config_id=ret_config.id if ret_config else None,
+                    document_count=0,
+                    chunk_count=0,
+                    status="ready",
                 )
-                if ret_config is None:
-                    ret_config = session.scalar(select(RetrievalConfiguration))
+                session.add(kb)
 
-            kb_id = str(uuid.uuid4())
-            collection_name = collection_name_for_knowledge_base(kb_id)
+                # Lock embedding dimensions and model space in IndexMetadata
+                index_metadata = IndexMetadata(
+                    knowledge_base_id=kb_id,
+                    vector_collection_name=collection_name,
+                    embedding_provider=emb_config.provider_type,
+                    embedding_model_name=emb_config.model_name,
+                    embedding_dimensions=dimensions,
+                    vector_count=0,
+                    sparse_count=0,
+                    needs_reindex=False,
+                )
+                session.add(index_metadata)
+                session.flush()
+                session.refresh(kb)
+                session.refresh(index_metadata)
+                session.expunge(kb)
+                session.expunge(index_metadata)
+                return kb, index_metadata, collection_name, dimensions
 
-            kb = KnowledgeBase(
-                id=kb_id,
-                name=name_clean,
-                description=description.strip() if description else None,
-                embedding_config_id=emb_config.id,
-                retrieval_config_id=ret_config.id if ret_config else None,
-                document_count=0,
-                chunk_count=0,
-                status="ready",
-            )
-            session.add(kb)
+        kb, index_metadata, collection_name, dimensions = await asyncio.to_thread(_create_records)
 
-            # Lock embedding dimensions and model space in IndexMetadata
-            index_metadata = IndexMetadata(
-                knowledge_base_id=kb_id,
-                vector_collection_name=collection_name,
-                embedding_provider=emb_config.provider_type,
-                embedding_model_name=emb_config.model_name,
-                embedding_dimensions=int(emb_config.dimensions),
-                vector_count=0,
-                sparse_count=0,
-                needs_reindex=False,
-            )
-            session.add(index_metadata)
-            session.commit()
-
-            # Ensure the dedicated vector collection is allocated in embedded Qdrant
-            await self.vector_store.ensure_collection(
-                collection_name,
-                embedding_dimensions=int(emb_config.dimensions),
-                index_metadata=index_metadata,
-            )
-
-            # Expunge so caller can access attributes safely outside session
-            session.refresh(kb)
-            session.expunge(kb)
-            return kb
+        # Allocate the dedicated vector collection AFTER closing the SQLite transaction
+        # so an active DB connection is never held across an await boundary.
+        await self.vector_store.ensure_collection(
+            collection_name,
+            embedding_dimensions=dimensions,
+            index_metadata=index_metadata,
+        )
+        return kb
 
     def list_knowledge_bases(self) -> list[KnowledgeBaseSummary]:
         """List all knowledge bases with aggregated statistics."""
@@ -317,68 +337,88 @@ class KnowledgeBaseService:
 
     async def get_knowledge_base_details(self, knowledge_base_id: str) -> KnowledgeBaseDetails:
         """Return deep status and index health diagnostics for a knowledge base."""
-        with self.session_factory() as session:
-            kb = session.get(KnowledgeBase, knowledge_base_id)
-            if kb is None:
-                raise KeyError(f"KnowledgeBase not found: {knowledge_base_id}")
+        def _load_snapshot() -> dict[str, Any]:
+            with self.session_factory() as session:
+                kb = session.get(KnowledgeBase, knowledge_base_id)
+                if kb is None:
+                    raise KeyError(f"KnowledgeBase not found: {knowledge_base_id}")
 
-            index_meta = session.scalar(
-                select(IndexMetadata).where(IndexMetadata.knowledge_base_id == knowledge_base_id)
-            )
-
-            # Calculate document status breakdown
-            doc_status_rows = session.execute(
-                select(Document.status, func.count(Document.id))
-                .where(Document.knowledge_base_id == knowledge_base_id)
-                .group_by(Document.status)
-            ).all()
-
-            docs_by_status: dict[str, int] = {
-                status: count for status, count in doc_status_rows
-            }
-            docs_by_status["total"] = sum(docs_by_status.values())
-
-            # Real chunk count
-            total_chunks = session.scalar(
-                select(func.count(DocumentChunk.id)).where(
-                    DocumentChunk.knowledge_base_id == knowledge_base_id
+                index_meta = session.scalar(
+                    select(IndexMetadata).where(IndexMetadata.knowledge_base_id == knowledge_base_id)
                 )
-            ) or 0
 
-            collection_name = (
-                index_meta.vector_collection_name
-                if index_meta
-                else collection_name_for_knowledge_base(knowledge_base_id)
-            )
+                doc_status_rows = session.execute(
+                    select(Document.status, func.count(Document.id))
+                    .where(Document.knowledge_base_id == knowledge_base_id)
+                    .group_by(Document.status)
+                ).all()
 
-            # Check collection health from vector store
-            coll_info = await self.vector_store.get_collection_info(collection_name)
-            is_healthy = (coll_info is not None) and not (
-                index_meta.needs_reindex if index_meta else False
-            )
+                docs_by_status: dict[str, int] = {
+                    status: count for status, count in doc_status_rows
+                }
+                docs_by_status["total"] = sum(docs_by_status.values())
 
-            return KnowledgeBaseDetails(
-                id=kb.id,
-                name=kb.name,
-                description=kb.description,
-                status=kb.status,
-                document_count=kb.document_count,
-                chunk_count=total_chunks,
-                documents_by_status=docs_by_status,
-                embedding_config_id=kb.embedding_config_id,
-                embedding_provider=index_meta.embedding_provider if index_meta else None,
-                embedding_model_name=index_meta.embedding_model_name if index_meta else None,
-                embedding_dimensions=index_meta.embedding_dimensions if index_meta else None,
-                retrieval_config_id=kb.retrieval_config_id,
-                vector_collection_name=collection_name,
-                vector_count=coll_info.point_count if coll_info else (index_meta.vector_count if index_meta else 0),
-                sparse_count=index_meta.sparse_count if index_meta else 0,
-                needs_reindex=index_meta.needs_reindex if index_meta else False,
-                is_healthy=is_healthy,
-                last_indexed_at=index_meta.last_indexed_at if index_meta else None,
-                created_at=kb.created_at,
-                updated_at=kb.updated_at,
-            )
+                total_chunks = session.scalar(
+                    select(func.count(DocumentChunk.id)).where(
+                        DocumentChunk.knowledge_base_id == knowledge_base_id
+                    )
+                ) or 0
+
+                collection_name = (
+                    index_meta.vector_collection_name
+                    if index_meta
+                    else collection_name_for_knowledge_base(knowledge_base_id)
+                )
+                return {
+                    "id": kb.id,
+                    "name": kb.name,
+                    "description": kb.description,
+                    "status": kb.status,
+                    "document_count": kb.document_count,
+                    "chunk_count": total_chunks,
+                    "documents_by_status": docs_by_status,
+                    "embedding_config_id": kb.embedding_config_id,
+                    "embedding_provider": index_meta.embedding_provider if index_meta else None,
+                    "embedding_model_name": index_meta.embedding_model_name if index_meta else None,
+                    "embedding_dimensions": index_meta.embedding_dimensions if index_meta else None,
+                    "retrieval_config_id": kb.retrieval_config_id,
+                    "vector_collection_name": collection_name,
+                    "index_vector_count": index_meta.vector_count if index_meta else 0,
+                    "sparse_count": index_meta.sparse_count if index_meta else 0,
+                    "needs_reindex": index_meta.needs_reindex if index_meta else False,
+                    "last_indexed_at": index_meta.last_indexed_at if index_meta else None,
+                    "created_at": kb.created_at,
+                    "updated_at": kb.updated_at,
+                }
+
+        snap = await asyncio.to_thread(_load_snapshot)
+
+        # Query vector store AFTER releasing the SQLite connection/read snapshot
+        coll_info = await self.vector_store.get_collection_info(snap["vector_collection_name"])
+        is_healthy = (coll_info is not None) and not snap["needs_reindex"]
+
+        return KnowledgeBaseDetails(
+            id=snap["id"],
+            name=snap["name"],
+            description=snap["description"],
+            status=snap["status"],
+            document_count=snap["document_count"],
+            chunk_count=snap["chunk_count"],
+            documents_by_status=snap["documents_by_status"],
+            embedding_config_id=snap["embedding_config_id"],
+            embedding_provider=snap["embedding_provider"],
+            embedding_model_name=snap["embedding_model_name"],
+            embedding_dimensions=snap["embedding_dimensions"],
+            retrieval_config_id=snap["retrieval_config_id"],
+            vector_collection_name=snap["vector_collection_name"],
+            vector_count=coll_info.point_count if coll_info else snap["index_vector_count"],
+            sparse_count=snap["sparse_count"],
+            needs_reindex=snap["needs_reindex"],
+            is_healthy=is_healthy,
+            last_indexed_at=snap["last_indexed_at"],
+            created_at=snap["created_at"],
+            updated_at=snap["updated_at"],
+        )
 
     async def update_knowledge_base(
         self,
@@ -464,6 +504,8 @@ class KnowledgeBaseService:
             if kb is None:
                 return False
 
+            collection_name = self._resolve_collection_name(session, knowledge_base_id)
+
             # 1. Cancel active jobs
             active_jobs = session.scalars(
                 select(ProcessingJob.id).where(
@@ -480,12 +522,16 @@ class KnowledgeBaseService:
                 except Exception:
                     logger.debug("Failed cancelling job %s during KB deletion", job_id)
 
-        # 2. Delete vector collection in embedded Qdrant
-        collection_name = collection_name_for_knowledge_base(knowledge_base_id)
-        try:
-            await self.vector_store.delete_collection(collection_name)
-        except Exception as exc:
-            logger.warning("Error deleting vector collection %s: %s", collection_name, exc)
+        # 2. Delete vector collection in embedded Qdrant (plus default fallback if reindexed)
+        collections_to_delete = [collection_name]
+        default_collection = collection_name_for_knowledge_base(knowledge_base_id)
+        if default_collection != collection_name:
+            collections_to_delete.append(default_collection)
+        for target_collection in collections_to_delete:
+            try:
+                await self.vector_store.delete_collection(target_collection)
+            except Exception as exc:
+                logger.warning("Error deleting vector collection %s: %s", target_collection, exc)
 
         # 3. Purge sparse FTS5 entries
         try:
@@ -595,27 +641,33 @@ class KnowledgeBaseService:
             or "bin"
         )
 
-        # Insert Document record
-        with self.session_factory() as session:
-            kb = session.get(KnowledgeBase, knowledge_base_id)
-            doc = Document(
-                id=doc_id,
-                knowledge_base_id=knowledge_base_id,
-                filename=filename_clean,
-                original_rel_path=stored_file.relative_path,
-                file_type=resolved_type,
-                file_size_bytes=stored_file.file_size_bytes,
-                sha256_hash=stored_file.sha256_hash,
-                status="QUEUED",
-                chunk_count=0,
-                metadata_json=metadata_json or {},
-            )
-            session.add(doc)
-            if kb is not None:
-                kb.document_count += 1
-            session.commit()
-            session.refresh(doc)
-            session.expunge(doc)
+        def _insert_document() -> Document:
+            with write_session_scope(self.session_factory) as session:
+                doc = Document(
+                    id=doc_id,
+                    knowledge_base_id=knowledge_base_id,
+                    filename=filename_clean,
+                    original_rel_path=stored_file.relative_path,
+                    file_type=resolved_type,
+                    file_size_bytes=stored_file.file_size_bytes,
+                    sha256_hash=stored_file.sha256_hash,
+                    status="QUEUED",
+                    chunk_count=0,
+                    metadata_json=metadata_json or {},
+                )
+                session.add(doc)
+                session.flush()
+                reconcile_knowledge_base_counters(
+                    session,
+                    knowledge_base_id,
+                    update_last_indexed=False,
+                )
+                session.flush()
+                session.refresh(doc)
+                session.expunge(doc)
+                return doc
+
+        doc = await asyncio.to_thread(_insert_document)
 
         # Enqueue document ingestion job
         mgr = self.current_job_manager
@@ -648,6 +700,7 @@ class KnowledgeBaseService:
 
             original_path = doc.original_rel_path
             processed_path = doc.processed_rel_path
+            collection_name = self._resolve_collection_name(session, knowledge_base_id)
 
             # Find active jobs to cancel
             active_jobs = session.scalars(
@@ -667,7 +720,6 @@ class KnowledgeBaseService:
                     logger.debug("Failed cancelling job %s during doc deletion", job_id)
 
         # 2. Delete vectors from embedded Qdrant collection
-        collection_name = collection_name_for_knowledge_base(knowledge_base_id)
         try:
             await self.vector_store.delete_by_document_id(
                 collection_name=collection_name,
@@ -698,28 +750,21 @@ class KnowledgeBaseService:
         except Exception as exc:
             logger.warning("Error deleting files for document %s: %s", document_id, exc)
 
-        # 5. Delete SQLite Document record and update KB counters atomically
-        with self.session_factory() as session:
-            target_doc = session.get(Document, document_id)
-            if target_doc is not None:
-                session.delete(target_doc)
+        # 5. Delete SQLite Document record and update KB & IndexMetadata counters atomically
+        def _delete_doc_row() -> None:
+            with write_session_scope(self.session_factory) as session:
+                target_doc = session.get(Document, document_id)
+                if target_doc is not None:
+                    session.delete(target_doc)
+                    session.flush()
 
-            target_kb = session.get(KnowledgeBase, knowledge_base_id)
-            if target_kb is not None:
-                target_kb.document_count = session.scalar(
-                    select(func.count(Document.id)).where(
-                        Document.knowledge_base_id == knowledge_base_id,
-                        Document.id != document_id,
-                    )
-                ) or 0
-                target_kb.chunk_count = session.scalar(
-                    select(func.count(DocumentChunk.id)).where(
-                        DocumentChunk.knowledge_base_id == knowledge_base_id,
-                        DocumentChunk.document_id != document_id,
-                    )
-                ) or 0
+                reconcile_knowledge_base_counters(
+                    session,
+                    knowledge_base_id,
+                    update_last_indexed=True,
+                )
 
-            session.commit()
+        await asyncio.to_thread(_delete_doc_row)
 
         logger.info(
             "Successfully deleted document %s from knowledge base %s.",
@@ -740,7 +785,7 @@ class KnowledgeBaseService:
         with self.session_factory() as session:
             stmt = select(Document).where(Document.knowledge_base_id == knowledge_base_id)
             if status is not None:
-                stmt = stmt.where(Document.status == status.strip().lower())
+                stmt = stmt.where(func.upper(Document.status) == status.strip().upper())
             stmt = stmt.order_by(Document.created_at.desc()).offset(offset).limit(limit)
 
             docs = session.scalars(stmt).all()
@@ -792,6 +837,73 @@ class KnowledgeBaseService:
             )
 
     # ── Reindexing & Search ───────────────────────────────────────────────────
+
+    async def reindex_document(
+        self,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> str:
+        """Purge prior indexed chunks/vectors for one document and enqueue re-ingestion."""
+        with self.session_factory() as session:
+            doc = session.get(Document, document_id)
+            if doc is None or doc.knowledge_base_id != knowledge_base_id:
+                raise KeyError(f"Document not found: {document_id}")
+            if doc.status in {"QUEUED", "PROCESSING"}:
+                raise ValueError("Document is already queued or processing.")
+            active_jobs = session.scalars(
+                select(ProcessingJob.id).where(
+                    ProcessingJob.document_id == document_id,
+                    ProcessingJob.status.notin_(TERMINAL_STATUSES),
+                )
+            ).all()
+            if active_jobs:
+                raise ValueError("Document already has an active processing job.")
+            collection_name = self._resolve_collection_name(session, knowledge_base_id)
+
+        try:
+            await self.vector_store.delete_by_document_id(
+                collection_name=collection_name,
+                document_id=document_id,
+            )
+        except Exception as exc:
+            logger.warning("Error deleting prior vectors for document %s: %s", document_id, exc)
+
+        with self.session_factory() as session:
+            target_doc = session.get(Document, document_id)
+            if target_doc is None:
+                raise KeyError(f"Document not found: {document_id}")
+            target_doc.status = "QUEUED"
+            target_doc.error_message = None
+            target_doc.chunk_count = 0
+            session.execute(
+                text("DELETE FROM document_chunks WHERE document_id = :doc_id"),
+                {"doc_id": document_id},
+            )
+            try:
+                session.execute(
+                    text("DELETE FROM document_chunks_fts WHERE document_id = :doc_id"),
+                    {"doc_id": document_id},
+                )
+            except Exception as exc:
+                logger.debug("Sparse cleanup notice during document reindex %s: %s", document_id, exc)
+            session.flush()
+            reconcile_knowledge_base_counters(
+                session,
+                knowledge_base_id,
+                update_last_indexed=False,
+            )
+            session.commit()
+
+        mgr = self.current_job_manager
+        if mgr is None:
+            raise RuntimeError("Job manager is not running.")
+        job_id = await submit_document_ingestion_job(
+            document_id=document_id,
+            knowledge_base_id=knowledge_base_id,
+            manager=mgr,
+        )
+        logger.info("Submitted reindex job %s for document %s in KB %s", job_id, document_id, knowledge_base_id)
+        return job_id
 
     async def trigger_reindex(
         self,
@@ -913,6 +1025,7 @@ class KnowledgeBaseService:
             chunks=chunks,
             embeddings=embeddings,
             metadata={"embedding_dimensions": expected_dims},
+            index_metadata=index_meta,
         )
 
 

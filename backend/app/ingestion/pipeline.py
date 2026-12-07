@@ -289,7 +289,8 @@ class IngestionPipeline:
 
         # ── extract ──────────────────────────────────────────────────────
         self._emit(progress_callback, stages, "extract", 8.0, "Extracting content")
-        extraction = extract_document(
+        extraction = await asyncio.to_thread(
+            extract_document,
             file_bytes,
             file_name=file_name,
             mime_type=mime_type,
@@ -336,7 +337,7 @@ class IngestionPipeline:
 
         # ── clean ────────────────────────────────────────────────────────
         self._emit(progress_callback, stages, "clean", 40.0, "Cleaning extracted text")
-        extraction.blocks = clean_blocks(extraction.blocks)
+        extraction.blocks = await asyncio.to_thread(clean_blocks, extraction.blocks)
         if not extraction.blocks:
             detail = "; ".join(extraction.warnings)
             raise ExtractionError(
@@ -353,7 +354,8 @@ class IngestionPipeline:
 
         # ── chunk ────────────────────────────────────────────────────────
         self._emit(progress_callback, stages, "chunk", 52.0, "Chunking document")
-        chunks = chunk_blocks(
+        chunks = await asyncio.to_thread(
+            chunk_blocks,
             extraction.blocks,
             document_id=document_id,
             knowledge_base_id=knowledge_base_id,

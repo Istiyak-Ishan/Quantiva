@@ -5,11 +5,14 @@ FastAPI routes for Document & Job management (Prompt P5.3).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import select
 
 from app.api.routes.dependencies import verify_desktop_token
@@ -21,6 +24,7 @@ from app.core.knowledge_bases import (
 from app.jobs.manager import (
     get_local_job_manager,
 )
+from app.services.ingestion.upload_validation import read_bounded_upload_bytes
 from app.storage.database import SessionLocal
 from app.storage.models import Document, DocumentChunk, ProcessingJob
 
@@ -39,7 +43,39 @@ MIME_MAP = {
     "png": "image/png",
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "html": "text/html",
+    "htm": "text/html",
+    "svg": "image/svg+xml",
 }
+
+SAFE_INLINE_MIME_TYPES = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+    }
+)
+
+
+def _sanitize_download_filename(raw_filename: str | None) -> str:
+    base = os.path.basename((raw_filename or "document").replace("\\", "/"))
+    cleaned = "".join(
+        ch
+        for ch in base
+        if ch != '"' and ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)
+    ).strip()
+    return cleaned or "document"
+
+
+def _build_content_disposition(raw_filename: str | None, media_type: str) -> str:
+    safe_name = _sanitize_download_filename(raw_filename)
+    ascii_fallback = safe_name.encode("ascii", "ignore").decode("ascii").strip() or "document"
+    encoded_utf8 = quote(safe_name, safe="")
+    disposition = "inline" if media_type.lower() in SAFE_INLINE_MIME_TYPES else "attachment"
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
 
 
 def _serialize_job(job: ProcessingJob) -> dict[str, Any]:
@@ -116,15 +152,17 @@ async def upload_documents(
     for file in files:
         filename = file.filename or "uploaded_file.bin"
         try:
-            content = await file.read()
+            content = await read_bounded_upload_bytes(file)
             doc = await service.upload_document(
                 knowledge_base_id=kb_id,
                 file_content=content,
                 filename=filename,
                 allow_overwrite=allow_overwrite,
             )
-            doc_summary = service.get_document(kb_id, doc.id)
+            doc_summary = await asyncio.to_thread(service.get_document, kb_id, doc.id)
             uploaded.append(doc_summary.to_dict() if doc_summary else {"id": doc.id, "filename": filename})
+        except HTTPException:
+            raise
         except DuplicateDocumentError as exc:
             failed.append({
                 "filename": filename,
@@ -152,66 +190,12 @@ async def upload_documents(
 
 # ── Document Inspection Endpoints ─────────────────────────────────────────────
 
-async def _handle_legacy_if_needed(request: Request, doc_id: str, handler_name: str, **extra_kwargs) -> tuple[bool, Any]:
-    """Fallback handler for legacy cloud tests that pass Bearer auth without X-Quantiva-Token."""
-    auth_header = request.headers.get("Authorization")
-    desktop_token = request.headers.get("X-Quantiva-Token")
-    if auth_header and not desktop_token:
-        import inspect
-        import uuid as _uuid
-        from fastapi.security import HTTPAuthorizationCredentials
-        from app.core.dependencies import get_current_user, get_db
-        import app.api.v1.documents as legacy_docs
-
-        try:
-            doc_uuid = _uuid.UUID(doc_id)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid UUID for legacy endpoint")
-
-        token_str = auth_header.split()[-1]
-        creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token_str)
-
-        db_dep = request.app.dependency_overrides.get(get_db, get_db)
-        user_dep = request.app.dependency_overrides.get(get_current_user, get_current_user)
-
-        async def _execute_with_db(db):
-            if inspect.iscoroutinefunction(user_dep):
-                user = await user_dep(request=request, credentials=creds, db=db)
-            else:
-                user = user_dep(request=request, credentials=creds, db=db)
-            legacy_handler = getattr(legacy_docs, handler_name)
-            res = await legacy_handler(doc_id=doc_uuid, current_user=user, db=db, **extra_kwargs)
-            if handler_name == "delete_document":
-                return True, Response(status_code=status.HTTP_204_NO_CONTENT)
-            return True, res
-
-        if inspect.isasyncgenfunction(db_dep):
-            async for db in db_dep():
-                return await _execute_with_db(db)
-        elif inspect.isgeneratorfunction(db_dep):
-            for db in db_dep():
-                return await _execute_with_db(db)
-        elif inspect.iscoroutinefunction(db_dep):
-            db = await db_dep()
-            return await _execute_with_db(db)
-        else:
-            db = db_dep()
-            return await _execute_with_db(db)
-
-    return False, None
-
-
 @router.get("/documents/{doc_id}", operation_id="desktop_get_document")
-async def get_document(
+def get_document(
     doc_id: str,
-    request: Request,
+    _token: str = Depends(verify_desktop_token),
 ) -> Any:
     """Retrieve metadata for a specific document."""
-    handled, res = await _handle_legacy_if_needed(request, doc_id, "get_document")
-    if handled:
-        return res
-
-    verify_desktop_token(request.headers.get("X-Quantiva-Token"))
     with SessionLocal() as session:
         doc = session.get(Document, doc_id)
         if doc is None:
@@ -235,18 +219,13 @@ async def get_document(
 
 
 @router.get("/documents/{doc_id}/chunks", operation_id="desktop_get_document_chunks")
-async def get_document_chunks(
+def get_document_chunks(
     doc_id: str,
-    request: Request,
+    _token: str = Depends(verify_desktop_token),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
     """Inspect paginated chunks extracted from a document for citation preview."""
-    handled, res = await _handle_legacy_if_needed(request, doc_id, "get_document_chunks")
-    if handled:
-        return res
-
-    verify_desktop_token(request.headers.get("X-Quantiva-Token"))
     with SessionLocal() as session:
         doc = session.get(Document, doc_id)
         if doc is None:
@@ -296,39 +275,71 @@ def get_document_file(
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        headers={
+            "Content-Disposition": _build_content_disposition(filename, media_type),
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
 @router.delete("/documents/{doc_id}", operation_id="desktop_delete_document")
 async def delete_document(
     doc_id: str,
-    request: Request,
+    _token: str = Depends(verify_desktop_token),
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
 ) -> Any:
-    """Delete a document across vector store, FTS5 sparse index, local files, and database.
+    """Delete a document across vector store, FTS5 sparse index, local files, and database."""
+    def _lookup_kb_id() -> str | None:
+        with SessionLocal() as session:
+            doc = session.get(Document, doc_id)
+            return doc.knowledge_base_id if doc is not None else None
 
-    Supports both X-Quantiva-Token for desktop and Authorization: Bearer fallback for legacy cloud tests.
-    """
-    handled, res = await _handle_legacy_if_needed(request, doc_id, "delete_document")
-    if handled:
-        return res
-
-    # Validate desktop token
-    desktop_token = request.headers.get("X-Quantiva-Token")
-    verify_desktop_token(desktop_token)
-
-    with SessionLocal() as session:
-        doc = session.get(Document, doc_id)
-        if doc is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document not found: {doc_id}")
-        kb_id = doc.knowledge_base_id
+    kb_id = await asyncio.to_thread(_lookup_kb_id)
+    if kb_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document not found: {doc_id}")
 
     success = await service.delete_document(kb_id, doc_id)
     if not success:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document not found: {doc_id}")
 
     return {"success": True, "id": doc_id, "knowledge_base_id": kb_id, "message": "Document deleted cleanly."}
+
+
+@router.post("/documents/{doc_id}/reindex", operation_id="desktop_reindex_document")
+async def reindex_document(
+    doc_id: str,
+    _token: str = Depends(verify_desktop_token),
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> Any:
+    """Re-enqueue single-document ingestion in its desktop Knowledge Base."""
+    def _lookup_doc() -> tuple[str, str] | None:
+        with SessionLocal() as session:
+            doc = session.get(Document, doc_id)
+            if doc is None:
+                return None
+            return doc.knowledge_base_id, doc.filename
+
+    found = await asyncio.to_thread(_lookup_doc)
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Document not found: {doc_id}")
+    kb_id, filename = found
+
+    try:
+        job_id = await service.reindex_document(kb_id, doc_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+    return {
+        "id": doc_id,
+        "knowledge_base_id": kb_id,
+        "filename": filename,
+        "status": "QUEUED",
+        "job_id": job_id,
+    }
 
 
 # ── Background Processing Jobs Endpoints ──────────────────────────────────────

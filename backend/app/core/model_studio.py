@@ -173,6 +173,7 @@ class ModelStudioService:
             created: dict[str, Any] = {}
 
             # 1. Local LLM Preset
+            local_llm_created = False
             local_llm = s.scalar(
                 select(ModelConfiguration).where(
                     ModelConfiguration.name == PRESET_LOCAL_LLM_NAME
@@ -193,6 +194,7 @@ class ModelStudioService:
                     is_default=not has_other_default_llm,
                 )
                 s.add(local_llm)
+                local_llm_created = True
                 created["local_llm"] = local_llm
             else:
                 created["local_llm"] = local_llm
@@ -208,7 +210,7 @@ class ModelStudioService:
                     id=str(uuid.uuid4()),
                     name=PRESET_CLOUD_LLM_NAME,
                     provider_type=ProviderType.GEMINI.value,
-                    model_name="gemini-2.5-flash",
+                    model_name=getattr(self._settings, "GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite"),
                     temperature=0.2,
                     max_tokens=4096,
                     is_default=False,
@@ -217,6 +219,21 @@ class ModelStudioService:
                 created["cloud_llm"] = cloud_llm
             else:
                 created["cloud_llm"] = cloud_llm
+
+            if str(getattr(self._settings, "QUANTIVA_SERVER_MODE", "desktop")).strip().lower() == "web":
+                google_key = str(getattr(self._settings, "GOOGLE_API_KEY", None) or "").strip()
+                if (
+                    google_key
+                    and not google_key.startswith("replace-with")
+                    and google_key != "mock-key-for-tests"
+                    and not cloud_llm.has_api_key
+                ):
+                    self._credentials.set_api_key(cloud_llm.id, google_key)
+                    cloud_llm.has_api_key = True
+                    cloud_llm.credential_key_id = cloud_llm.id
+                    if local_llm_created:
+                        local_llm.is_default = False
+                        cloud_llm.is_default = True
 
             # 3. Local Embedding Preset
             local_embed = s.scalar(
@@ -234,8 +251,14 @@ class ModelStudioService:
                     id=str(uuid.uuid4()),
                     name=PRESET_LOCAL_EMBEDDING_NAME,
                     provider_type=ProviderType.SENTENCE_TRANSFORMERS.value,
-                    model_name="intfloat/multilingual-e5-base",
-                    dimensions=768,
+                    model_name=getattr(
+                        self._settings,
+                        "LOCAL_EMBEDDING_MODEL",
+                        "intfloat/multilingual-e5-small",
+                    ),
+                    dimensions=int(
+                        getattr(self._settings, "LOCAL_EMBEDDING_DIMENSIONS", 384)
+                    ),
                     batch_size=32,
                     is_default=not has_other_default_embed,
                 )
@@ -271,6 +294,9 @@ class ModelStudioService:
                     final_top_k=8,
                     enable_agentic_mode=True,
                     max_agent_iterations=5,
+                    enable_python_sandbox=True,
+                    enable_data_analyst=True,
+                    citation_strictness="strict",
                     is_default=not has_other_default_retrieval,
                 )
                 s.add(local_reranker)
@@ -289,6 +315,58 @@ class ModelStudioService:
     def ensure_presets(self, session: Session | None = None) -> None:
         """Helper to ensure presets exist without returning values."""
         self.seed_presets(session=session)
+
+    def hydrate_registry(self, session: Session | None = None) -> None:
+        """Seed presets if missing and hydrate ProviderRegistry from persisted configs."""
+        def _hydrate(s: Session) -> None:
+            self.ensure_presets(session=s)
+
+            llm_cfg = (
+                s.scalar(
+                    select(ModelConfiguration).where(
+                        ModelConfiguration.is_default.is_(True)
+                    )
+                )
+                or s.scalar(
+                    select(ModelConfiguration).order_by(
+                        ModelConfiguration.created_at.asc()
+                    )
+                )
+            )
+            if llm_cfg is not None:
+                self._sync_registry_llm(llm_cfg)
+
+            emb_cfg = (
+                s.scalar(
+                    select(EmbeddingConfiguration).where(
+                        EmbeddingConfiguration.is_default.is_(True)
+                    )
+                )
+                or s.scalar(
+                    select(EmbeddingConfiguration).order_by(
+                        EmbeddingConfiguration.created_at.asc()
+                    )
+                )
+            )
+            if emb_cfg is not None:
+                self._sync_registry_embedding(emb_cfg)
+
+            ret_cfg = (
+                s.scalar(
+                    select(RetrievalConfiguration).where(
+                        RetrievalConfiguration.is_default.is_(True)
+                    )
+                )
+                or s.scalar(select(RetrievalConfiguration))
+            )
+            if ret_cfg is not None:
+                self._sync_registry_reranker(ret_cfg)
+
+        if session is not None:
+            _hydrate(session)
+            return
+        with session_scope(self._session_factory) as s:
+            _hydrate(s)
 
     # ── LLM Configuration Management ──────────────────────────────────────────
 
@@ -835,6 +913,25 @@ class ModelStudioService:
 
             config_id = payload.get("id") or str(uuid.uuid4())
             is_default = bool(payload.get("is_default", False))
+            base_url = (
+                payload.get("reranker_base_url")
+                if "reranker_base_url" in payload
+                else payload.get("base_url")
+            )
+            api_key = (
+                payload.get("reranker_api_key")
+                if "reranker_api_key" in payload
+                else payload.get("api_key")
+            )
+
+            reranker_credential_key_id: str | None = None
+            reranker_has_api_key = False
+            if api_key:
+                reranker_credential_key_id = (
+                    payload.get("reranker_credential_key_id") or config_id
+                )
+                self._credentials.set_api_key(reranker_credential_key_id, api_key)
+                reranker_has_api_key = True
 
             if is_default:
                 s.execute(
@@ -853,9 +950,15 @@ class ModelStudioService:
                 enable_reranking=bool(payload.get("enable_reranking", True)),
                 reranker_provider=payload.get("reranker_provider") or payload.get("provider_type"),
                 reranker_model=payload.get("reranker_model") or payload.get("model_name"),
+                reranker_base_url=base_url,
+                reranker_credential_key_id=reranker_credential_key_id,
+                reranker_has_api_key=reranker_has_api_key,
                 final_top_k=int(payload.get("final_top_k", 8)),
                 enable_agentic_mode=bool(payload.get("enable_agentic_mode", True)),
                 max_agent_iterations=int(payload.get("max_agent_iterations", 5)),
+                enable_python_sandbox=bool(payload.get("enable_python_sandbox", True)),
+                enable_data_analyst=bool(payload.get("enable_data_analyst", True)),
+                citation_strictness=str(payload.get("citation_strictness") or "strict"),
                 is_default=is_default,
             )
             s.add(config)
@@ -904,14 +1007,38 @@ class ModelStudioService:
                 "final_top_k",
                 "enable_agentic_mode",
                 "max_agent_iterations",
+                "enable_python_sandbox",
+                "enable_data_analyst",
+                "citation_strictness",
             ):
-                if field_name in payload:
+                if field_name in payload and payload[field_name] is not None:
                     setattr(config, field_name, payload[field_name])
 
             if "reranker_provider" in payload or "provider_type" in payload:
                 config.reranker_provider = payload.get("reranker_provider") or payload.get("provider_type")
             if "reranker_model" in payload or "model_name" in payload:
                 config.reranker_model = payload.get("reranker_model") or payload.get("model_name")
+            if "reranker_base_url" in payload:
+                config.reranker_base_url = payload["reranker_base_url"]
+            elif "base_url" in payload:
+                config.reranker_base_url = payload["base_url"]
+
+            if "reranker_api_key" in payload or "api_key" in payload:
+                new_key = (
+                    payload.get("reranker_api_key")
+                    if "reranker_api_key" in payload
+                    else payload.get("api_key")
+                )
+                if new_key:
+                    cred_id = config.reranker_credential_key_id or config.id
+                    self._credentials.set_api_key(cred_id, new_key)
+                    config.reranker_credential_key_id = cred_id
+                    config.reranker_has_api_key = True
+                else:
+                    if config.reranker_credential_key_id:
+                        self._credentials.delete_api_key(config.reranker_credential_key_id)
+                    config.reranker_credential_key_id = None
+                    config.reranker_has_api_key = False
 
             if payload.get("is_default") is True:
                 s.execute(
@@ -942,6 +1069,12 @@ class ModelStudioService:
             config = s.get(RetrievalConfiguration, config_id)
             if config is None:
                 return False
+
+            if config.reranker_credential_key_id:
+                try:
+                    self._credentials.delete_api_key(config.reranker_credential_key_id)
+                except Exception:
+                    pass
 
             was_default = config.is_default
             s.delete(config)
@@ -1000,10 +1133,15 @@ class ModelStudioService:
             return _get_default(s)
 
     def _sync_registry_reranker(self, config: RetrievalConfiguration) -> None:
+        api_key = None
+        if config.reranker_has_api_key and config.reranker_credential_key_id:
+            api_key = self._credentials.get_api_key(config.reranker_credential_key_id)
         self._registry.set_reranker_config(
             RerankerConfig(
                 provider=config.reranker_provider or ProviderType.CROSS_ENCODER.value,
                 model=config.reranker_model or "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                base_url=config.reranker_base_url,
+                api_key=api_key,
                 enabled=config.enable_reranking,
                 top_k=config.final_top_k,
             )
@@ -1171,14 +1309,38 @@ class ModelStudioService:
             or payload.get("model_name")
             or "cross-encoder/ms-marco-MiniLM-L-6-v2"
         )
-        base_url = payload.get("base_url")
-        api_key = payload.get("api_key")
+        base_url = (
+            payload.get("reranker_base_url")
+            if "reranker_base_url" in payload
+            else payload.get("base_url")
+        )
+        api_key = (
+            payload.get("reranker_api_key")
+            if "reranker_api_key" in payload
+            else payload.get("api_key")
+        )
 
-        if config_id and not payload.get("reranker_model") and not payload.get("model_name"):
-            saved = self.get_retrieval_config(config_id, session=session)
-            if saved is not None:
+        saved = (
+            self.get_retrieval_config(config_id, session=session)
+            if config_id
+            else self.get_default_retrieval_config(session=session)
+        )
+        if saved is not None and (
+            config_id
+            or (saved.reranker_provider == provider_type and not api_key)
+        ):
+            if config_id and not payload.get("reranker_model") and not payload.get("model_name"):
                 provider_type = saved.reranker_provider or provider_type
                 model_name = saved.reranker_model or model_name
+            if base_url is None and (config_id or saved.reranker_provider == provider_type):
+                base_url = saved.reranker_base_url
+            if (
+                not api_key
+                and (config_id or saved.reranker_provider == provider_type)
+                and saved.reranker_has_api_key
+                and saved.reranker_credential_key_id
+            ):
+                api_key = self._credentials.get_api_key(saved.reranker_credential_key_id)
 
         reranker_config = RerankerConfig(
             provider=provider_type,

@@ -7,8 +7,11 @@ from app.storage.backup import (
     CURRENT_SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
     create_backup,
+    create_backup_async,
     migrate_data_directory,
+    migrate_data_directory_async,
     restore_backup,
+    restore_backup_async,
     verify_backup_archive,
 )
 from app.storage.file_store import (
@@ -29,6 +32,7 @@ from app.storage.interfaces import (
 from app.storage.local_cache import (
     LocalCache,
     get_local_cache,
+    release_local_cache,
     reset_local_cache,
 )
 
@@ -47,10 +51,14 @@ __all__ = [
     "VectorStoreRepository",
     "WINDOWS_RESERVED_NAMES",
     "create_backup",
+    "create_backup_async",
     "get_local_cache",
     "migrate_data_directory",
+    "migrate_data_directory_async",
+    "release_local_cache",
     "reset_local_cache",
     "restore_backup",
+    "restore_backup_async",
     "sanitize_filename",
     "verify_backup_archive",
 ]

@@ -36,6 +36,7 @@ from app.providers.openai_common import (
     raise_for_openai_status,
     translate_openai_transport_error,
 )
+from app.security.url_validation import validate_provider_base_url
 
 DEFAULT_COHERE_BASE_URL = "https://api.cohere.com/v1"
 DEFAULT_JINA_BASE_URL = "https://api.jina.ai/v1"
@@ -91,6 +92,7 @@ class APIRerankerProvider(RerankerProvider):
         connect_timeout_seconds: float = 5.0,
         provider_label: str | None = None,
         is_local: bool = False,
+        allow_loopback: bool | None = None,
         requires_api_key: bool = False,
         document_field: str = "documents",
         send_top_n: bool = True,
@@ -102,7 +104,16 @@ class APIRerankerProvider(RerankerProvider):
                 f"style must be one of {_STYLES}, got {style!r}"
             )
 
-        self._base_url = (base_url or DEFAULT_COHERE_BASE_URL).strip().rstrip("/")
+        resolved_allow_loopback = (
+            allow_loopback
+            if allow_loopback is not None
+            else (is_local or normalized_style == STYLE_OPENAI_COMPATIBLE)
+        )
+        candidate_url = base_url if base_url and base_url.strip() else DEFAULT_COHERE_BASE_URL
+        self._base_url = validate_provider_base_url(
+            candidate_url,
+            allow_loopback=resolved_allow_loopback,
+        )
         self._model_name = model
         self._api_key = api_key or ""
         self._style = normalized_style
@@ -144,6 +155,7 @@ class APIRerankerProvider(RerankerProvider):
             self._client = httpx.AsyncClient(
                 transport=self._transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
         return self._client

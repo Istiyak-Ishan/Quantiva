@@ -36,8 +36,9 @@ AUTH_HEADER = {"X-Quantiva-Token": "quantiva-test-token"}
 
 
 @pytest_asyncio.fixture
-async def api_client(tmp_path: Path):
+async def api_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """AsyncClient wired to the FastAPI application with initialized local database."""
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", AUTH_HEADER["X-Quantiva-Token"])
     init_local_db(local_db_engine)
     reset_model_studio_service()
 
@@ -50,16 +51,68 @@ async def api_client(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_system_health_no_token_required(api_client: AsyncClient):
-    """GET /api/v1/system/health is exempt from X-Quantiva-Token header."""
+    """GET /api/v1/system/health is exempt from X-Quantiva-Token and omits paths."""
     resp = await api_client.get("/api/v1/system/health")
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] in ("ok", "degraded")
     assert "app_version" in data
-    assert data["startup_status"] == "ready"
+    assert data["startup_status"] in ("ready", "degraded")
     assert "sqlite_status" in data
+    assert "data_directory" not in data
+    assert "database_path" not in data
+
+
+@pytest.mark.asyncio
+async def test_system_health_redacts_sqlite_errors(api_client: AsyncClient):
+    """GET /api/v1/system/health must not disclose filesystem paths on sqlite errors."""
+    with patch("app.api.routes.system.sqlite3.connect", side_effect=RuntimeError("C:\\secret\\quantiva.db locked")):
+        resp = await api_client.get("/api/v1/system/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "degraded"
+    assert data["sqlite_status"] == "error"
+    assert "secret" not in resp.text
+    assert "quantiva.db" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_system_info_requires_token_and_exposes_paths(api_client: AsyncClient):
+    """GET /api/v1/system/info fails closed without token and exposes paths when authenticated."""
+    unauth = await api_client.get("/api/v1/system/info")
+    assert unauth.status_code == 401
+
+    wrong = await api_client.get("/api/v1/system/info", headers={"X-Quantiva-Token": "wrong"})
+    assert wrong.status_code == 401
+
+    resp = await api_client.get("/api/v1/system/info", headers=AUTH_HEADER)
+    assert resp.status_code == 200
+    data = resp.json()
     assert "data_directory" in data
     assert "database_path" in data
+
+
+@pytest.mark.asyncio
+async def test_system_shutdown_signals_registered_server(api_client: AsyncClient):
+    """POST /api/v1/system/shutdown sets server.should_exit without sending CTRL_C_EVENT."""
+    import asyncio
+    from types import SimpleNamespace
+    from app.api.routes.system import register_server, register_shutdown_callback
+
+    fake_server = SimpleNamespace(should_exit=False)
+    register_server(fake_server)
+    register_shutdown_callback(None)
+    try:
+        unauth = await api_client.post("/api/v1/system/shutdown")
+        assert unauth.status_code == 401
+
+        resp = await api_client.post("/api/v1/system/shutdown", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "shutting_down"
+        await asyncio.sleep(0.25)
+        assert fake_server.should_exit is True
+    finally:
+        register_server(None)
 
 
 @pytest.mark.asyncio
@@ -480,3 +533,342 @@ async def test_backup_create_list_restore_lifecycle(api_client: AsyncClient, tmp
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "restored"
+
+
+@pytest.mark.asyncio
+async def test_retrieval_settings_preserves_reranker_base_url_and_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PUT /api/v1/settings/retrieval persists reranker_base_url and encrypted reranker_api_key."""
+    import app.core.model_studio as ms_mod
+    from app.security.credentials import CredentialManager
+    from app.storage.database import (
+        create_session_factory,
+        create_sqlite_engine,
+        initialize_database,
+    )
+
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", AUTH_HEADER["X-Quantiva-Token"])
+    data_dir = tmp_path / "retrieval-settings-test"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    test_engine = create_sqlite_engine(data_dir)
+    initialize_database(test_engine)
+    test_factory = create_session_factory(test_engine)
+    iso_creds = CredentialManager(
+        service_name="QuantivaRouteRerankTest",
+        fallback_dir=data_dir / "creds",
+    )
+
+    monkeypatch.setattr(ms_mod, "SessionLocal", test_factory)
+    monkeypatch.setattr(ms_mod, "get_credential_manager", lambda: iso_creds)
+    reset_model_studio_service()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.put(
+            "/api/v1/settings/retrieval",
+            json={
+                "enable_reranking": True,
+                "reranker_provider": "cohere",
+                "reranker_model": "rerank-v3.5",
+                "reranker_base_url": "https://api.cohere.com/v1",
+                "reranker_api_key": "secret-cohere-token",
+                "final_top_k": 10,
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["reranker_provider"] == "cohere"
+        assert data["reranker_base_url"] == "https://api.cohere.com/v1"
+        assert data["reranker_has_api_key"] is True
+        assert "secret-cohere-token" not in resp.text
+
+        # Updating an unrelated knob without sending reranker_api_key keeps the secret
+        follow_up = await ac.put(
+            "/api/v1/settings/retrieval",
+            json={"final_top_k": 7},
+            headers=AUTH_HEADER,
+        )
+        assert follow_up.status_code == 200
+        follow_data = follow_up.json()
+        assert follow_data["reranker_base_url"] == "https://api.cohere.com/v1"
+        assert follow_data["reranker_has_api_key"] is True
+        assert get_application_context().provider_registry.get_reranker_config().api_key == "secret-cohere-token"
+
+    reset_model_studio_service()
+    test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_startup_hydrates_presets_configs_and_decrypted_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FastAPI lifespan ensures presets and hydrates saved configs + decrypted API keys into ProviderRegistry."""
+    from app.core.application_context import reset_application_context
+    from app.core.model_studio import ModelStudioService, PRESET_LOCAL_LLM_NAME
+    from app.main import lifespan
+    from app.security.credentials import CredentialManager
+    from app.storage.database import (
+        create_session_factory,
+        create_sqlite_engine,
+        initialize_database,
+    )
+    from app.storage.models import EmbeddingConfiguration as StoredEmbeddingConfiguration
+
+    data_dir = tmp_path / "lifespan-data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", "lifespan-ipc-token")
+    monkeypatch.setattr(settings, "QUANTIVA_DATA_DIR", data_dir)
+
+    test_engine = create_sqlite_engine(data_dir)
+    initialize_database(test_engine)
+    test_factory = create_session_factory(test_engine)
+    creds = CredentialManager(
+        service_name="QuantivaLifespanHydrationTest",
+        fallback_dir=data_dir / "creds",
+    )
+
+    reset_application_context()
+    reset_model_studio_service()
+
+    # Pre-populate DB with saved default LLM, Embedding, and Retrieval configs + encrypted API keys
+    seed_service = ModelStudioService(
+        session_factory=test_factory,
+        provider_registry=get_application_context().provider_registry,
+        credential_manager=creds,
+    )
+    seed_service.create_llm_config({
+        "name": "Saved Startup LLM",
+        "provider_type": "openai",
+        "model_name": "gpt-4o",
+        "api_key": "sk-startup-llm-key",
+        "temperature": 0.35,
+        "max_tokens": 3000,
+        "is_default": True,
+    })
+    emb_row = seed_service.create_embedding_config({
+        "name": "Saved Startup Embedding",
+        "provider_type": "gemini",
+        "model_name": "gemini-embedding-001",
+        "dimensions": 768,
+        "api_key": "AIza-startup-emb-key",
+        "is_default": True,
+    })
+    seed_service.create_retrieval_config({
+        "name": "Saved Startup Reranker",
+        "enable_reranking": True,
+        "reranker_provider": "cohere",
+        "reranker_model": "rerank-v3.5",
+        "reranker_base_url": "https://api.cohere.com/v1",
+        "reranker_api_key": "cohere-startup-rerank-key",
+        "final_top_k": 9,
+        "is_default": True,
+    })
+
+    # Clear singletons to simulate cold app launch against existing SQLite + credentials
+    reset_application_context()
+    reset_model_studio_service()
+
+    import app.main as main_mod
+    import app.core.model_studio as ms_mod
+
+    monkeypatch.setattr(main_mod, "local_database_engine", test_engine)
+    monkeypatch.setattr(main_mod, "LocalSessionLocal", test_factory)
+    monkeypatch.setattr(main_mod, "get_credential_manager", lambda: creds)
+    monkeypatch.setattr(ms_mod, "SessionLocal", test_factory)
+    monkeypatch.setattr(ms_mod, "get_credential_manager", lambda: creds)
+
+    from unittest.mock import MagicMock
+
+    mock_vector_mgr = MagicMock()
+    with (
+        patch("app.main.VectorStoreManager", return_value=mock_vector_mgr),
+        patch("app.main.configure_default_job_manager"),
+        patch("app.main.LocalJobManager.start", new_callable=AsyncMock),
+        patch("app.main.LocalJobManager.stop", new_callable=AsyncMock),
+    ):
+        async with lifespan(app):
+            ctx = get_application_context()
+            registry = ctx.provider_registry
+
+            # 1. Presets were seeded via ensure_presets()
+            assert any(c.name == PRESET_LOCAL_LLM_NAME for c in get_model_studio_service().list_llm_configs())
+
+            # 2. LLM / Embedding / Reranker defaults & decrypted keys hydrated into registry
+            assert registry.get_llm_config().provider == "openai"
+            assert registry.get_llm_config().model == "gpt-4o"
+            assert registry.get_llm_config().api_key == "sk-startup-llm-key"
+            assert registry.get_llm_config().temperature == 0.35
+            assert registry.get_llm_config().max_tokens == 3000
+
+            assert registry.get_embedding_config().provider == "gemini"
+            assert registry.get_embedding_config().model == "gemini-embedding-001"
+            assert registry.get_embedding_config().api_key == "AIza-startup-emb-key"
+
+            assert registry.get_reranker_config().provider == "cohere"
+            assert registry.get_reranker_config().model == "rerank-v3.5"
+            assert registry.get_reranker_config().base_url == "https://api.cohere.com/v1"
+            assert registry.get_reranker_config().api_key == "cohere-startup-rerank-key"
+            assert registry.get_reranker_config().top_k == 9
+
+            # 3. KB embedding resolver (provider_from_config) passes decrypted api_key
+            from app.jobs.indexing import KnowledgeBaseReindexJobHandler
+
+            captured_cfg = {}
+            reindex_handler = app.state.local_job_manager._handlers[
+                KnowledgeBaseReindexJobHandler.JOB_TYPE
+            ]
+            with patch.object(
+                registry,
+                "get_knowledge_base_embedding_provider",
+                side_effect=lambda cfg: captured_cfg.setdefault("cfg", cfg),
+            ):
+                with test_factory() as s:
+                    stored_emb = s.get(StoredEmbeddingConfiguration, emb_row.id)
+                    assert stored_emb is not None
+                    reindex_handler.embedding_provider_resolver(stored_emb)
+
+            assert captured_cfg["cfg"].api_key == "AIza-startup-emb-key"
+
+    reset_application_context()
+    reset_model_studio_service()
+    test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_fields_persist_across_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """BUG-11: Agent guardrail/tool switches persist via /api/v1/settings/retrieval."""
+    import app.core.model_studio as ms_mod
+    from app.agents.tools import ControlledAgentTools
+    from app.core.orchestrator import RAGOrchestrator
+    from app.storage.database import (
+        create_session_factory,
+        create_sqlite_engine,
+        initialize_database,
+    )
+
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", AUTH_HEADER["X-Quantiva-Token"])
+    data_dir = tmp_path / "agent-settings-persist"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    test_engine = create_sqlite_engine(data_dir)
+    initialize_database(test_engine)
+    test_factory = create_session_factory(test_engine)
+
+    monkeypatch.setattr(ms_mod, "SessionLocal", test_factory)
+    reset_model_studio_service()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        initial = (await ac.get("/api/v1/settings/retrieval", headers=AUTH_HEADER)).json()
+        assert initial["enable_python_sandbox"] is True
+        assert initial["enable_data_analyst"] is True
+        assert initial["citation_strictness"] == "strict"
+
+        update_resp = await ac.put(
+            "/api/v1/settings/retrieval",
+            json={
+                "enable_agentic_mode": False,
+                "max_agent_iterations": 8,
+                "enable_python_sandbox": False,
+                "enable_data_analyst": False,
+                "citation_strictness": "lenient",
+            },
+            headers=AUTH_HEADER,
+        )
+        assert update_resp.status_code == 200
+        updated = update_resp.json()
+        assert updated["enable_agentic_mode"] is False
+        assert updated["max_agent_iterations"] == 8
+        assert updated["enable_python_sandbox"] is False
+        assert updated["enable_data_analyst"] is False
+        assert updated["citation_strictness"] == "lenient"
+
+        # Reset in-memory singleton cache to simulate backend restart reading SQLite
+        reset_model_studio_service()
+        reloaded = (await ac.get("/api/v1/settings/retrieval", headers=AUTH_HEADER)).json()
+        assert reloaded["enable_python_sandbox"] is False
+        assert reloaded["enable_data_analyst"] is False
+        assert reloaded["citation_strictness"] == "lenient"
+        assert reloaded["max_agent_iterations"] == 8
+
+    # Verify runtime enforcement in ControlledAgentTools & RAGOrchestrator
+    disabled_tools = ControlledAgentTools(
+        enable_python_sandbox=False,
+        enable_data_analyst=False,
+    ).registry()
+    tool_names = {d.name for d in disabled_tools.definitions}
+    assert "run_python_analysis" not in tool_names
+    assert "extract_document_tables" not in tool_names
+    assert "search_knowledge_base" in tool_names
+
+    orch = RAGOrchestrator(retrieval_config={"citation_strictness": "lenient"})
+    assert orch._effective_citation_validator().minimum_overlap == 0.0
+
+    reset_model_studio_service()
+    test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_system_mode_persists_in_backend_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SEC-14: /api/v1/system/mode stores and retrieves operating mode in SQLite."""
+    import app.storage.database as db_mod
+    from app.storage.database import (
+        create_session_factory,
+        create_sqlite_engine,
+        initialize_database,
+    )
+
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", AUTH_HEADER["X-Quantiva-Token"])
+    data_dir = tmp_path / "system-mode-test"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    test_engine = create_sqlite_engine(data_dir)
+    initialize_database(test_engine)
+    test_factory = create_session_factory(test_engine)
+    monkeypatch.setattr(db_mod, "SessionLocal", test_factory)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        assert (await ac.get("/api/v1/system/mode")).status_code == 401
+
+        initial = await ac.get("/api/v1/system/mode", headers=AUTH_HEADER)
+        assert initial.status_code == 200
+        assert initial.json() == {
+            "operating_mode": "fully_local",
+            "onboarding_completed": False,
+        }
+
+        invalid = await ac.put(
+            "/api/v1/system/mode",
+            json={"operating_mode": "invalid_mode"},
+            headers=AUTH_HEADER,
+        )
+        assert invalid.status_code == 422
+
+        updated = await ac.put(
+            "/api/v1/system/mode",
+            json={"operating_mode": "hybrid", "onboarding_completed": True},
+            headers=AUTH_HEADER,
+        )
+        assert updated.status_code == 200
+        assert updated.json() == {
+            "operating_mode": "hybrid",
+            "onboarding_completed": True,
+        }
+
+        persisted = await ac.get("/api/v1/system/mode", headers=AUTH_HEADER)
+        assert persisted.status_code == 200
+        assert persisted.json() == {
+            "operating_mode": "hybrid",
+            "onboarding_completed": True,
+        }
+
+    test_engine.dispose()

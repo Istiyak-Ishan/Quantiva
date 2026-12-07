@@ -540,3 +540,161 @@ async def test_get_knowledge_base_details_and_listing(kb_test_env):
     assert details.documents_by_status.get("total") == 2
     assert details.is_healthy is True
     assert details.vector_collection_name == f"kb_{kb.id}"
+
+
+@pytest.mark.asyncio
+async def test_custom_collection_name_ingest_query_delete_and_counters(kb_test_env):
+    from unittest.mock import patch
+
+    from app.jobs.ingestion import (
+        DocumentIngestionJobHandler,
+        submit_document_ingestion_job,
+    )
+    from app.providers.interfaces.embedding import EmbeddingProvider
+    from app.providers.interfaces.types import ConnectionTestResult
+    from app.storage.sparse_store import SQLiteSparseIndex
+
+    service, factory, vector_store, file_store, _mock_jm, data_dir = kb_test_env
+
+    class Mock384Embedding(EmbeddingProvider):
+        def provider_name(self) -> str:
+            return "mock"
+
+        def model_name(self) -> str:
+            return "mock-384"
+
+        def get_dimensions(self) -> int:
+            return 384
+
+        async def embed_documents(self, texts, batch_size=32):
+            return [make_vector(384, 1.0) for _ in texts]
+
+        async def embed_query(self, query):
+            return make_vector(384, 1.0)
+
+        async def test_embedding(self):
+            return ConnectionTestResult(
+                success=True,
+                latency_ms=0.0,
+                provider="mock",
+                model="mock-384",
+                detected_dimensions=384,
+            )
+
+    kb = await service.create_knowledge_base(
+        name="Custom Collection KB",
+        embedding_config_id="emb-config-384",
+    )
+    default_col = collection_name_for_knowledge_base(kb.id)
+    custom_col = "custom_finance_vectors_v2"
+
+    # Simulate a KB promoted to a custom vector_collection_name and remove default col
+    await vector_store.ensure_collection(custom_col, embedding_dimensions=384)
+    await vector_store.delete_collection(default_col)
+    with factory() as session:
+        meta = session.scalar(
+            select(IndexMetadata).where(IndexMetadata.knowledge_base_id == kb.id)
+        )
+        assert meta is not None
+        meta.vector_collection_name = custom_col
+        session.commit()
+
+    # Bind real SQLiteSparseIndex & LocalJobManager to same SQLite engine
+    with factory() as session:
+        engine = session.get_bind()
+    sparse_store = SQLiteSparseIndex(engine)
+    real_jm = LocalJobManager(
+        factory,
+        worker_count=1,
+        vector_store=vector_store,
+        sparse_store=sparse_store,
+    )
+    handler = DocumentIngestionJobHandler(
+        factory,
+        embedding_provider_resolver=lambda _kb_id: Mock384Embedding(),
+        vector_store=vector_store,
+        sparse_store=sparse_store,
+        data_dir=data_dir,
+    )
+    real_jm.register_handler(handler.JOB_TYPE, handler)
+    service.job_manager = real_jm
+
+    await real_jm.start()
+    try:
+        # 1. Seed a pre-existing FAILED doc; upload_document must NOT count FAILED docs
+        with factory() as session:
+            session.add(
+                Document(
+                    knowledge_base_id=kb.id,
+                    filename="broken.txt",
+                    original_rel_path="broken.txt",
+                    file_type="txt",
+                    file_size_bytes=10,
+                    sha256_hash="b" * 64,
+                    status="FAILED",
+                    chunk_count=0,
+                )
+            )
+            session.commit()
+
+        # Spy on manual SQLiteSparseIndex.index_chunks to verify triggers avoid redundant writes
+        with patch.object(sparse_store, "index_chunks", wraps=sparse_store.index_chunks) as spy_index:
+            doc = await service.upload_document(
+                kb.id,
+                b"Custom collection quarterly earnings grew 22 percent in Q4.",
+                "earnings.txt",
+            )
+            jobs = await real_jm._database(
+                lambda s: list(s.scalars(select(ProcessingJob).where(ProcessingJob.document_id == doc.id)))
+            )
+            assert len(jobs) == 1
+            completed_job = await real_jm.wait_for_job(jobs[0].id, timeout=10)
+            assert completed_job.status == JobStatus.COMPLETED.value
+            spy_index.assert_not_called()
+
+        # 2. Custom collection holds the vectors; default kb_{id} collection was NOT recreated
+        assert await vector_store.get_collection_info(default_col) is None
+        custom_info = await vector_store.get_collection_info(custom_col)
+        assert custom_info is not None and custom_info.point_count == 1
+
+        # 3. Counters (IndexMetadata + KB) updated accurately, excluding FAILED doc
+        with factory() as session:
+            kb_row = session.get(KnowledgeBase, kb.id)
+            meta_row = session.scalar(
+                select(IndexMetadata).where(IndexMetadata.knowledge_base_id == kb.id)
+            )
+            assert kb_row is not None and meta_row is not None
+            assert kb_row.document_count == 1
+            assert kb_row.chunk_count == 1
+            assert meta_row.vector_count == 1
+            assert meta_row.sparse_count == 1
+            assert meta_row.last_indexed_at is not None
+
+        # 4. Sparse FTS5 search works via triggers + dense search queries custom_col
+        sparse_hits = await sparse_store.search_sparse(kb.id, "quarterly earnings", 5)
+        assert len(sparse_hits) == 1
+        dense_hits = await service.search(kb.id, make_vector(384, 1.0), top_k=5)
+        assert len(dense_hits) == 1
+
+        # 5. Deleting doc removes vectors from custom_col and resets all counters
+        deleted = await service.delete_document(kb.id, doc.id)
+        assert deleted is True
+        custom_info_after = await vector_store.get_collection_info(custom_col)
+        assert custom_info_after is not None and custom_info_after.point_count == 0
+        assert await sparse_store.search_sparse(kb.id, "quarterly earnings", 5) == []
+
+        with factory() as session:
+            kb_row = session.get(KnowledgeBase, kb.id)
+            meta_row = session.scalar(
+                select(IndexMetadata).where(IndexMetadata.knowledge_base_id == kb.id)
+            )
+            assert kb_row.document_count == 0
+            assert kb_row.chunk_count == 0
+            assert meta_row.vector_count == 0
+            assert meta_row.sparse_count == 0
+
+        # 6. Deleting KB deletes custom_col cleanly
+        assert await service.delete_knowledge_base(kb.id) is True
+        assert await vector_store.get_collection_info(custom_col) is None
+    finally:
+        await real_jm.stop()

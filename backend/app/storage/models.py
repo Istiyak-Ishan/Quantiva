@@ -133,12 +133,26 @@ class RetrievalConfiguration(Base):
     )
     reranker_provider: Mapped[str | None] = mapped_column(String(64))
     reranker_model: Mapped[str | None] = mapped_column(String(255))
+    reranker_base_url: Mapped[str | None] = mapped_column(String(512))
+    reranker_credential_key_id: Mapped[str | None] = mapped_column(String(128))
+    reranker_has_api_key: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
     final_top_k: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
     enable_agentic_mode: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True
     )
     max_agent_iterations: Mapped[int] = mapped_column(
         Integer, nullable=False, default=5
+    )
+    enable_python_sandbox: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    enable_data_analyst: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    citation_strictness: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="strict"
     )
     is_default: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, index=True

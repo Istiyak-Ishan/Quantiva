@@ -24,6 +24,7 @@ Conforms to :class:`~app.providers.interfaces.embedding.EmbeddingProvider`.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -44,6 +45,7 @@ from app.providers.local_models import (
 )
 
 DEFAULT_EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
+logger = logging.getLogger(__name__)
 
 _PASSAGE_PREFIX = "passage: "
 _QUERY_PREFIX = "query: "
@@ -172,8 +174,20 @@ class SentenceTransformersEmbeddingProvider(EmbeddingProvider):
             from sentence_transformers import (  # heavy, lazy by design
                 SentenceTransformer,
             )
+        except ModuleNotFoundError as exc:
+            if getattr(exc, "name", None) == "sentence_transformers":
+                raise self._error(_UNAVAILABLE_HINT, retriable=False) from exc
+            logger.exception("Failed importing dependency required by sentence_transformers")
+            raise self._error(
+                f"Failed to import local embedding dependency ({type(exc).__name__}: {exc}).",
+                retriable=False,
+            ) from exc
         except Exception as exc:
-            raise self._error(_UNAVAILABLE_HINT, retriable=False) from exc
+            logger.exception("Failed initializing sentence_transformers runtime")
+            raise self._error(
+                f"Failed to initialize local embedding runtime ({type(exc).__name__}: {exc}).",
+                retriable=False,
+            ) from exc
 
         self._device = detect_device(self._device_preference)
         kwargs: dict[str, Any] = {

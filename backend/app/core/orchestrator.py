@@ -31,6 +31,7 @@ import asyncio
 import inspect
 import json
 import logging
+from pathlib import Path
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ from app.agents.data_analyst import DataAnalystAgent
 from app.agents.reasoning import (
     AgentRunResult,
     TokenCallback,
+    accumulate_usage,
     parse_react_response,
 )
 from app.agents.tools import (
@@ -54,6 +56,7 @@ from app.agents.tools import (
     ControlledAgentTools,
 )
 from app.core.application_context import get_provider_registry
+from app.core.prompts import SystemPrompts
 from app.ingestion.pipeline import IngestionPipeline
 from app.ingestion.types import (
     DenseIndexer,
@@ -71,13 +74,14 @@ from app.providers.interfaces.types import (
     GenerationConfig,
     TokenUsage,
 )
-from app.providers.registry import IndexMetadata, ProviderRegistry
+from app.providers.registry import IndexMetadata, ProviderRegistry, RerankerConfig
 from app.retrieval.pipeline import RetrievalPipeline
 from app.retrieval.types import (
     RetrievalMode,
     RetrievalResult,
     RetrievedChunk,
 )
+from app.security.credentials import get_credential_manager
 from app.security.sandbox import LocalPythonSandbox
 from app.storage.interfaces import SparseIndexRepository, VectorStoreRepository
 
@@ -88,12 +92,7 @@ OrchestratorMode = Literal["direct", "agentic"]
 
 _DONE_SENTINEL = object()
 
-DEFAULT_DIRECT_RAG_SYSTEM_PROMPT = (
-    "You are Quantiva, an enterprise document intelligence assistant. "
-    "Answer the user's question using ONLY the provided context blocks. "
-    "Every factual assertion must cite its source chunk using [index] notation "
-    "(e.g., [1], [2]). Never invent facts or citations not grounded in the context."
-)
+DEFAULT_DIRECT_RAG_SYSTEM_PROMPT = SystemPrompts.DIRECT_RAG
 
 
 # ── Ingestion Indexer Adapters ────────────────────────────────────────────────
@@ -207,6 +206,11 @@ class StreamingThinkParser:
         self._buffer = ""
         return res
 
+    def reset(self) -> None:
+        """Reset parser state between reasoning/tool-call iterations."""
+        self.in_think = False
+        self._buffer = ""
+
 
 # ── Response Dataclass ────────────────────────────────────────────────────────
 
@@ -240,6 +244,7 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
         max_iterations: int = 5,
         generation_config: GenerationConfig | None = None,
         on_thought: TokenCallback | None = None,
+        synthesize_on_limit: bool = False,
     ) -> None:
         super().__init__(
             llm_provider,
@@ -250,6 +255,7 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
             tools=tools,
             max_iterations=max_iterations,
             generation_config=generation_config,
+            synthesize_on_limit=synthesize_on_limit,
         )
         self.on_thought = on_thought
 
@@ -264,6 +270,7 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
         messages.extend(history or ())
         messages.append(ChatMessage(ChatRole.USER, query.strip()))
         tool_calls_made = 0
+        total_usage: TokenUsage | None = None
 
         for iteration in range(1, self.max_iterations + 1):
             response = await self._generate(
@@ -271,6 +278,7 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
                 native_tools=False,
                 on_token=None,
             )
+            total_usage = accumulate_usage(total_usage, response.usage)
             parsed = parse_react_response(response.content)
 
             if parsed.thought and self.on_thought is not None:
@@ -298,14 +306,24 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
                     tool_calls_made,
                     iteration,
                     False,
+                    usage=total_usage,
                 )
 
             messages.append(ChatMessage(ChatRole.ASSISTANT, response.content))
             messages.append(
                 ChatMessage(
                     ChatRole.USER,
-                    "Your response was empty or malformed. Use Action JSON or Final Answer.",
+                    SystemPrompts.MALFORMED_REACT_RECOVERY,
                 )
+            )
+
+        if self.synthesize_on_limit and tool_calls_made > 0:
+            return await self._synthesize_after_limit(
+                messages,
+                tool_calls_made=tool_calls_made,
+                total_usage=total_usage,
+                used_native_tool_calling=False,
+                on_token=on_token,
             )
 
         from app.agents.reasoning import AgentIterationLimitError
@@ -313,6 +331,126 @@ class OrchestratedDataAnalystAgent(DataAnalystAgent):
         raise AgentIterationLimitError(
             f"Agent exceeded the configured maximum of {self.max_iterations} iterations"
         )
+
+
+def _active_sqlite_db_available() -> bool:
+    """Return True when the SQLite SessionLocal engine backs an initialized DB."""
+    try:
+        import app.storage.database as db_mod
+
+        engine = getattr(db_mod, "engine", None)
+        if engine is None:
+            return False
+        db_name = str(getattr(getattr(engine, "url", None), "database", "") or "")
+        return bool(db_name and (db_name == ":memory:" or Path(db_name).exists()))
+    except Exception:
+        return False
+
+
+def build_sqlite_table_extractor(
+    knowledge_base_id: str | None = None,
+) -> Callable[..., dict[str, Any]]:
+    """Create a KB-scoped table extractor backed by ingested SQLite table chunks."""
+
+    def _extract_tables(
+        *,
+        document_id: str,
+        table_indices: list[int] | None = None,
+    ) -> dict[str, Any]:
+        import app.storage.database as db_mod
+        from sqlalchemy import select
+        from app.storage.models import Document, DocumentChunk
+
+        with db_mod.SessionLocal() as session:
+            doc = session.get(Document, document_id)
+            if doc is None or (
+                knowledge_base_id is not None and doc.knowledge_base_id != knowledge_base_id
+            ):
+                return {
+                    "success": False,
+                    "error": f"Document not found in knowledge base: {document_id}",
+                }
+            stmt = (
+                select(DocumentChunk)
+                .where(
+                    DocumentChunk.document_id == document_id,
+                    DocumentChunk.is_table.is_(True),
+                )
+                .order_by(DocumentChunk.chunk_index.asc())
+            )
+            if knowledge_base_id is not None:
+                stmt = stmt.where(DocumentChunk.knowledge_base_id == knowledge_base_id)
+            rows = list(session.scalars(stmt).all())
+            tables = [
+                {
+                    "table_index": idx,
+                    "chunk_id": row.id,
+                    "page_number": row.page_number,
+                    "sheet_name": row.sheet_name,
+                    "section_title": row.section_title,
+                    "content": row.content,
+                }
+                for idx, row in enumerate(rows)
+                if table_indices is None or idx in table_indices
+            ]
+            return {
+                "success": True,
+                "document_id": doc.id,
+                "filename": doc.filename,
+                "tables": tables,
+            }
+
+    return _extract_tables
+
+
+def _load_active_db_retrieval_config(
+    knowledge_base_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Load KB-specific or system-default RetrievalConfiguration when SQLite DB is initialized."""
+    if not _active_sqlite_db_available():
+        return None
+    try:
+        import app.storage.database as db_mod
+        from sqlalchemy import select
+        from app.storage.models import KnowledgeBase, RetrievalConfiguration
+
+        with db_mod.SessionLocal() as session:
+            ret_cfg = None
+            if knowledge_base_id:
+                kb = session.get(KnowledgeBase, knowledge_base_id)
+                if kb is not None and kb.retrieval_config_id:
+                    ret_cfg = session.get(RetrievalConfiguration, kb.retrieval_config_id)
+            if ret_cfg is None:
+                ret_cfg = session.scalar(
+                    select(RetrievalConfiguration).where(RetrievalConfiguration.is_default.is_(True))
+                )
+            if ret_cfg is None:
+                ret_cfg = session.scalar(select(RetrievalConfiguration))
+            if ret_cfg is None:
+                return None
+            return {
+                "search_mode": ret_cfg.search_mode,
+                "dense_top_k": ret_cfg.dense_top_k,
+                "sparse_top_k": ret_cfg.sparse_top_k,
+                "rrf_k": ret_cfg.rrf_k,
+                "dense_weight": ret_cfg.dense_weight,
+                "sparse_weight": ret_cfg.sparse_weight,
+                "enable_reranking": ret_cfg.enable_reranking,
+                "reranker_provider": ret_cfg.reranker_provider,
+                "reranker_model": ret_cfg.reranker_model,
+                "reranker_base_url": ret_cfg.reranker_base_url,
+                "reranker_credential_key_id": ret_cfg.reranker_credential_key_id,
+                "reranker_has_api_key": ret_cfg.reranker_has_api_key,
+                "final_top_k": ret_cfg.final_top_k,
+                "enable_agentic_mode": ret_cfg.enable_agentic_mode,
+                "max_agent_iterations": ret_cfg.max_agent_iterations,
+                "enable_python_sandbox": getattr(ret_cfg, "enable_python_sandbox", True),
+                "enable_data_analyst": getattr(ret_cfg, "enable_data_analyst", True),
+                "citation_strictness": getattr(ret_cfg, "citation_strictness", "strict"),
+                "is_default": ret_cfg.is_default,
+            }
+    except Exception:
+        return None
 
 
 # ── Unified RAG Orchestrator ──────────────────────────────────────────────────
@@ -341,6 +479,9 @@ class RAGOrchestrator:
         system_prompt: str | None = None,
         max_agent_iterations: int = 5,
         generation_config: GenerationConfig | None = None,
+        llm_provider: LLMProvider | None = None,
+        reranker_provider: RerankerProvider | None = None,
+        retrieval_config: Any | None = None,
     ) -> None:
         self.provider_registry = provider_registry or get_provider_registry()
         self._retrieval_pipeline = retrieval_pipeline
@@ -364,11 +505,27 @@ class RAGOrchestrator:
             temperature=0.2,
             max_tokens=4096,
         )
+        self._llm_provider = llm_provider
+        self._reranker_provider = reranker_provider
+        self.retrieval_config = retrieval_config
 
     # ── Provider Resolution ───────────────────────────────────────────────────
 
+    def _uses_app_sqlite_runtime(self) -> bool:
+        """True only when orchestrator is bound to the live app SQLite/registry runtime."""
+        if not _active_sqlite_db_available():
+            return False
+        from app.storage.sparse_store import SQLiteSparseIndex
+
+        return (
+            self.provider_registry is get_provider_registry()
+            or isinstance(self.sparse_index, SQLiteSparseIndex)
+        )
+
     def get_llm_provider(self) -> LLMProvider:
-        """Return the active LLM provider from the registry."""
+        """Return the resolved per-request or active registry LLM provider."""
+        if self._llm_provider is not None:
+            return self._llm_provider
         return self.provider_registry.get_llm_provider()
 
     def get_embedding_provider(
@@ -383,8 +540,49 @@ class RAGOrchestrator:
         return self.provider_registry.get_embedding_provider()
 
     def get_reranker_provider(self) -> RerankerProvider:
-        """Return the active reranker provider from the registry."""
+        """Return the resolved per-request or active registry reranker provider."""
+        if self._reranker_provider is not None:
+            return self._reranker_provider
         return self.provider_registry.get_reranker_provider()
+
+    def _extract_retrieval_params(
+        self,
+        config_obj: Any | None,
+        *,
+        mode_override: RetrievalMode | None,
+    ) -> dict[str, Any]:
+        """Normalise RetrievalConfiguration ORM/mapping values into RetrievalPipeline kwargs."""
+        def _get(key: str, default: Any) -> Any:
+            if config_obj is None:
+                return default
+            if isinstance(config_obj, Mapping):
+                val = config_obj.get(key, default)
+            else:
+                val = getattr(config_obj, key, default)
+            return default if val is None else val
+
+        raw_mode = _get("search_mode", self.retrieval_mode)
+        valid_modes = {"hybrid", "dense_only", "sparse_only"}
+        resolved_mode: RetrievalMode = (
+            cast(RetrievalMode, mode_override)
+            if mode_override is not None
+            else (cast(RetrievalMode, raw_mode) if raw_mode in valid_modes else self.retrieval_mode)
+        )
+        dense_top_k = max(1, int(_get("dense_top_k", 20)))
+        sparse_top_k = max(1, int(_get("sparse_top_k", 20)))
+        final_top_k = max(1, int(_get("final_top_k", 8)))
+        initial_top_k = max(25, dense_top_k, sparse_top_k, final_top_k)
+        return {
+            "mode": resolved_mode,
+            "rerank_enabled": bool(_get("enable_reranking", True)),
+            "rrf_k": max(0, int(_get("rrf_k", 60))),
+            "dense_weight": max(0.0, float(_get("dense_weight", 1.0))),
+            "sparse_weight": max(0.0, float(_get("sparse_weight", 1.0))),
+            "dense_top_k": dense_top_k,
+            "sparse_top_k": sparse_top_k,
+            "initial_top_k": initial_top_k,
+            "final_top_k": final_top_k,
+        }
 
     def get_retrieval_pipeline(
         self,
@@ -392,14 +590,57 @@ class RAGOrchestrator:
         knowledge_base_id: str | None = None,
         index_metadata: IndexMetadata | None = None,
         mode: RetrievalMode | None = None,
+        retrieval_config: Any | None = None,
     ) -> RetrievalPipeline:
         """Resolve or dynamically build a RetrievalPipeline using current active providers."""
-        target_mode = mode or self.retrieval_mode
+        effective_cfg = (
+            retrieval_config
+            if retrieval_config is not None
+            else (
+                self.retrieval_config
+                if self.retrieval_config is not None
+                else (
+                    _load_active_db_retrieval_config(knowledge_base_id)
+                    if self._uses_app_sqlite_runtime()
+                    else None
+                )
+            )
+        )
+        params = self._extract_retrieval_params(
+            effective_cfg,
+            mode_override=mode,
+        )
+        target_mode: RetrievalMode = params["mode"]
         active_embedding = self.get_embedding_provider(
             knowledge_base_id=knowledge_base_id,
             index_metadata=index_metadata,
         )
         active_reranker = self.get_reranker_provider()
+        if (
+            self._reranker_provider is None
+            and isinstance(effective_cfg, Mapping)
+            and effective_cfg.get("enable_reranking", True)
+            and not effective_cfg.get("is_default", True)
+            and effective_cfg.get("reranker_provider")
+            and effective_cfg.get("reranker_model")
+        ):
+            rerank_api_key = None
+            cred_id = effective_cfg.get("reranker_credential_key_id")
+            if effective_cfg.get("reranker_has_api_key") and cred_id:
+                rerank_api_key = get_credential_manager().get_api_key(str(cred_id))
+            try:
+                active_reranker = self.provider_registry.create_reranker_provider(
+                    RerankerConfig(
+                        provider=str(effective_cfg["reranker_provider"]),
+                        model=str(effective_cfg["reranker_model"]),
+                        enabled=True,
+                        base_url=effective_cfg.get("reranker_base_url"),
+                        api_key=rerank_api_key,
+                        top_k=params["final_top_k"],
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Falling back to default reranker after KB reranker init failure: %s", exc)
 
         meta = index_metadata or self.index_metadata
         if meta is None and self.vector_store is not None:
@@ -420,16 +661,22 @@ class RAGOrchestrator:
             )
 
         if self._retrieval_pipeline is not None:
-            # Check if active providers match the cached pipeline
+            # Check if active providers and retrieval params match the cached pipeline
+            rerank_stage = getattr(self._retrieval_pipeline, "_reranking", None)
             if (
                 self._retrieval_pipeline.embedding_provider is active_embedding
-                and getattr(self._retrieval_pipeline, "_reranking", None)
-                and getattr(self._retrieval_pipeline._reranking, "reranker", None) is active_reranker
-                and (mode is None or self._retrieval_pipeline.mode == target_mode)
+                and rerank_stage is not None
+                and getattr(rerank_stage, "reranker", None) is active_reranker
+                and bool(getattr(rerank_stage, "enabled", True)) == params["rerank_enabled"]
+                and self._retrieval_pipeline.mode == target_mode
+                and int(getattr(self._retrieval_pipeline, "final_top_k", params["final_top_k"]))
+                == params["final_top_k"]
+                and int(getattr(self._retrieval_pipeline, "rrf_k", params["rrf_k"]))
+                == params["rrf_k"]
             ):
                 return self._retrieval_pipeline
 
-        # Construct a pipeline bound to current registry providers and repositories
+        # Construct a pipeline bound to current registry providers and RetrievalConfiguration
         return RetrievalPipeline(
             mode=target_mode,
             embedding_provider=active_embedding,
@@ -437,7 +684,14 @@ class RAGOrchestrator:
             sparse_index=self.sparse_index,
             index_metadata=meta,
             reranker=active_reranker,
-            rerank_enabled=True,
+            rerank_enabled=params["rerank_enabled"],
+            rrf_k=params["rrf_k"],
+            dense_weight=params["dense_weight"],
+            sparse_weight=params["sparse_weight"],
+            dense_top_k=params["dense_top_k"],
+            sparse_top_k=params["sparse_top_k"],
+            initial_top_k=params["initial_top_k"],
+            final_top_k=params["final_top_k"],
         )
 
     # ── Document Ingestion ────────────────────────────────────────────────────
@@ -453,8 +707,8 @@ class RAGOrchestrator:
         collection_name: str | None = None,
         progress_callback: ProgressCallback | None = None,
         allow_duplicates: bool = False,
-        chunk_size: int = 512,
-        chunk_overlap: int = 64,
+        chunk_size: int = 1200,
+        chunk_overlap: int = 160,
         index_metadata: IndexMetadata | None = None,
     ) -> IngestionResult:
         """Ingest a document using the active embedding provider and configured stores."""
@@ -534,6 +788,30 @@ class RAGOrchestrator:
             "total_tokens": int(usage.total_tokens),
         }
 
+    def _get_retrieval_setting(self, key: str, default: Any = None) -> Any:
+        cfg = self.retrieval_config
+        if cfg is None:
+            return default
+        if isinstance(cfg, Mapping):
+            val = cfg.get(key, default)
+        else:
+            val = getattr(cfg, key, default)
+        return default if val is None else val
+
+    def _effective_citation_validator(self) -> CitationValidator:
+        strictness = str(self._get_retrieval_setting("citation_strictness", "strict")).lower()
+        if strictness == "balanced":
+            return CitationValidator(
+                minimum_overlap=0.05,
+                snippet_length=self.citation_validator.snippet_length,
+            )
+        if strictness == "lenient":
+            return CitationValidator(
+                minimum_overlap=0.0,
+                snippet_length=self.citation_validator.snippet_length,
+            )
+        return self.citation_validator
+
     @staticmethod
     def _build_context_prompt(chunks: Sequence[RetrievedChunk]) -> str:
         parts: list[str] = []
@@ -583,6 +861,7 @@ class RAGOrchestrator:
                     retrieval_mode=retrieval_mode,
                     generation_config=generation_config,
                     system_prompt=self.system_prompt,
+                    history=history,
                     start_time=start_time,
                 ):
                     yield event
@@ -636,6 +915,7 @@ class RAGOrchestrator:
         answer_parts: list[str] = []
         reasoning_parts: list[str] = []
         sources: list[RetrievedChunk] = []
+        seen_source_ids: set[str] = set()
         citations: list[StructuredCitation] = []
         usage: TokenUsage | None = None
         latency_ms = 0.0
@@ -662,7 +942,12 @@ class RAGOrchestrator:
                 reasoning_parts.append(data.get("text", ""))
             elif event_type == "sources":
                 for item in data:
-                    sources.append(_normalise_chunk(item))
+                    chunk_obj = _normalise_chunk(item)
+                    if chunk_obj.chunk_id and chunk_obj.chunk_id in seen_source_ids:
+                        continue
+                    if chunk_obj.chunk_id:
+                        seen_source_ids.add(chunk_obj.chunk_id)
+                    sources.append(chunk_obj)
             elif event_type == "citations":
                 for item in data:
                     citations.append(
@@ -712,6 +997,7 @@ class RAGOrchestrator:
         retrieval_mode: RetrievalMode | None,
         generation_config: GenerationConfig | None,
         system_prompt: str | None,
+        history: Sequence[ChatMessage] | None,
         start_time: float,
     ) -> AsyncIterator[dict[str, Any]]:
         # 1. Retrieve
@@ -738,12 +1024,12 @@ class RAGOrchestrator:
 
         # 4. Context Build
         context_text = self._build_context_prompt(retrieval_result.chunks)
-        effective_sys = system_prompt or DEFAULT_DIRECT_RAG_SYSTEM_PROMPT
-        user_prompt = f"Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:"
-        messages = [
-            ChatMessage(ChatRole.SYSTEM, effective_sys),
-            ChatMessage(ChatRole.USER, user_prompt),
-        ]
+        effective_sys = system_prompt or SystemPrompts.DIRECT_RAG
+        user_prompt = SystemPrompts.build_direct_rag_user_prompt(context_text, query)
+        messages = [ChatMessage(ChatRole.SYSTEM, effective_sys)]
+        if history:
+            messages.extend(history)
+        messages.append(ChatMessage(ChatRole.USER, user_prompt))
 
         # 5. Stream / Generate
         llm = self.get_llm_provider()
@@ -807,7 +1093,7 @@ class RAGOrchestrator:
 
         # 6. Validate Citations
         full_answer = "".join(answer_parts)
-        validation: CitationValidationResult = self.citation_validator.validate_citations(
+        validation: CitationValidationResult = self._effective_citation_validator().validate_citations(
             full_answer,
             retrieval_result.chunks,
         )
@@ -850,6 +1136,8 @@ class RAGOrchestrator:
         )
         sb = sandbox or self.sandbox or LocalPythonSandbox()
         extractor = table_extractor or self.table_extractor
+        if extractor is None and self._uses_app_sqlite_runtime():
+            extractor = build_sqlite_table_extractor(knowledge_base_id)
 
         # Build tools
         if agent_tools is not None:
@@ -864,12 +1152,15 @@ class RAGOrchestrator:
                 sandbox=sb,
                 table_extractor=extractor,
                 knowledge_base_id=knowledge_base_id,
+                enable_python_sandbox=bool(self._get_retrieval_setting("enable_python_sandbox", True)),
+                enable_data_analyst=bool(self._get_retrieval_setting("enable_data_analyst", True)),
             )
             base_registry = controlled.registry()
 
         queue: asyncio.Queue[dict[str, Any] | object] = asyncio.Queue()
         accumulated_chunks: list[RetrievedChunk] = []
         seen_chunk_ids: set[str] = set()
+        parser = StreamingThinkParser()
 
         # Wrap tools to emit status, reranking, and sources events
         wrapped_tools: list[AgentTool] = []
@@ -915,6 +1206,7 @@ class RAGOrchestrator:
                             serialized = [self._serialize_chunk(c) for c in new_chunks]
                             await queue.put({"event": "sources", "data": serialized})
 
+                    parser.reset()
                     await queue.put({"event": "status", "data": {"stage": "thinking"}})
                     return result
 
@@ -928,7 +1220,6 @@ class RAGOrchestrator:
             )
 
         wrapped_registry = AgentToolRegistry(wrapped_tools)
-        parser = StreamingThinkParser()
         is_generating = False
 
         async def on_token(delta_text: str) -> None:
@@ -946,6 +1237,19 @@ class RAGOrchestrator:
         async def on_thought(thought_text: str) -> None:
             await queue.put({"event": "reasoning_delta", "data": {"text": thought_text}})
 
+        configured_max_iters = (
+            getattr(self.retrieval_config, "max_agent_iterations", None)
+            if self.retrieval_config is not None and not isinstance(self.retrieval_config, Mapping)
+            else (
+                self.retrieval_config.get("max_agent_iterations")
+                if isinstance(self.retrieval_config, Mapping)
+                else None
+            )
+        )
+        effective_max_iters = max_iterations or (
+            int(configured_max_iters) if configured_max_iters else self.max_agent_iterations
+        )
+
         agent = OrchestratedDataAnalystAgent(
             llm_provider=llm,
             retrieval_pipeline=pipeline,
@@ -953,9 +1257,10 @@ class RAGOrchestrator:
             table_extractor=extractor,
             knowledge_base_id=knowledge_base_id,
             tools=wrapped_registry,
-            max_iterations=max_iterations or self.max_agent_iterations,
+            max_iterations=effective_max_iters,
             generation_config=generation_config or self.generation_config,
             on_thought=on_thought,
+            synthesize_on_limit=True,
         )
         if system_prompt:
             agent.system_prompt = system_prompt
@@ -977,7 +1282,7 @@ class RAGOrchestrator:
                         await queue.put({"event": "token_delta", "data": {"text": text}})
 
                 # Validate citations on final answer
-                validation: CitationValidationResult = self.citation_validator.validate_citations(
+                validation: CitationValidationResult = self._effective_citation_validator().validate_citations(
                     run_res.answer,
                     accumulated_chunks,
                 )
@@ -989,7 +1294,7 @@ class RAGOrchestrator:
                     {
                         "event": "done",
                         "data": {
-                            "usage": self._serialize_usage(None),
+                            "usage": self._serialize_usage(run_res.usage),
                             "latency_ms": latency_ms,
                         },
                     }
@@ -1031,5 +1336,6 @@ __all__ = [
     "StageType",
     "StreamingThinkParser",
     "VectorStoreDenseIndexer",
+    "build_sqlite_table_extractor",
     "format_sse",
 ]

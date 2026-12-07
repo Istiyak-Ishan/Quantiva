@@ -242,3 +242,26 @@ async def test_explicit_batch_index_and_delete_are_transactional(sparse_database
 
     await store.delete_by_document_id("direct-kb", "direct-document")
     assert await store.search_sparse("direct-kb", "sparse evidence", 5) == []
+
+
+async def test_sparse_index_init_does_not_rerun_schema_or_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.storage.sparse_store as sparse_mod
+
+    engine = create_sqlite_engine(tmp_path / "no-prune")
+    initialize_database(engine)
+    try:
+        with monkeypatch.context() as mp:
+            calls = 0
+
+            def fail_if_called(_bind):
+                nonlocal calls
+                calls += 1
+                raise AssertionError("initialize_fts5_schema must not run per instantiation")
+
+            mp.setattr(sparse_mod, "initialize_fts5_schema", fail_if_called)
+            store_a = SQLiteSparseIndex(engine)
+            store_b = SQLiteSparseIndex(engine)
+            assert store_a is not store_b
+            assert calls == 0
+    finally:
+        engine.dispose()

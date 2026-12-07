@@ -1,4 +1,4 @@
-﻿"""
+"""
 app/providers/interfaces/types.py
 ──────────────────────────────────────────────────────────────────────────────
 Normalized, provider-agnostic type definitions for the Quantiva provider
@@ -92,6 +92,9 @@ class ToolCallRequest:
 
     arguments: dict[str, Any]
     """Decoded keyword arguments for the tool function."""
+
+    provider_metadata: dict[str, Any] = field(default_factory=dict)
+    """Optional provider-specific metadata (e.g., Gemini thought signatures)."""
 
 
 @dataclass

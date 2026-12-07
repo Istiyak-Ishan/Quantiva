@@ -34,7 +34,66 @@ from app.ingestion.types import (
     ExtractionResult,
 )
 
-__all__ = ["extract_document", "needs_ocr", "validate_document"]
+__all__ = [
+    "MAX_OFFICE_COMPRESSION_RATIO",
+    "MAX_OFFICE_ZIP_ENTRIES",
+    "extract_document",
+    "needs_ocr",
+    "validate_document",
+    "validate_office_zip_archive",
+]
+
+MAX_OFFICE_ZIP_ENTRIES = 10_000
+MAX_OFFICE_COMPRESSION_RATIO = 100.0
+_RATIO_CHECK_MIN_BYTES = 1024 * 1024  # 1 MiB threshold avoids false positives on tiny XML
+
+
+def validate_office_zip_archive(
+    archive: zipfile.ZipFile,
+    *,
+    max_uncompressed_bytes: int,
+    expected_member: str | None = None,
+    max_entries: int = MAX_OFFICE_ZIP_ENTRIES,
+    max_compression_ratio: float = MAX_OFFICE_COMPRESSION_RATIO,
+    ratio_check_min_bytes: int = _RATIO_CHECK_MIN_BYTES,
+) -> None:
+    """Enforce structure, entry count, total uncompressed cap, and ratio caps on Office ZIPs."""
+    entries = archive.infolist()
+    names = {info.filename for info in entries}
+    if "[Content_Types].xml" not in names or (
+        expected_member is not None and expected_member not in names
+    ):
+        raise DocumentValidationError(
+            "Office document does not contain the expected XML parts"
+        )
+    if len(entries) > max_entries:
+        raise DocumentValidationError(
+            f"Office document contains too many archive entries ({len(entries)} > {max_entries})"
+        )
+
+    total_uncompressed = 0
+    for info in entries:
+        if info.flag_bits & 1:
+            raise DocumentValidationError("Encrypted Office documents are not supported")
+        if info.file_size < 0:
+            raise DocumentValidationError("Invalid negative archive member size")
+        total_uncompressed += info.file_size
+        if total_uncompressed > max_uncompressed_bytes:
+            raise DocumentValidationError(
+                f"Office document expanded size exceeds limit ({total_uncompressed} > {max_uncompressed_bytes} bytes)"
+            )
+        if not info.is_dir():
+            if info.compress_size <= 0 and info.file_size > 1024:
+                raise DocumentValidationError(
+                    f"Suspicious zero compressed size in Office entry '{info.filename}'"
+                )
+            if info.file_size >= ratio_check_min_bytes:
+                ratio = info.file_size / max(info.compress_size, 1)
+                if ratio > max_compression_ratio:
+                    raise DocumentValidationError(
+                        f"Office document entry '{info.filename}' exceeds compression ratio limit "
+                        f"({ratio:.1f}:1 > {max_compression_ratio:.0f}:1)"
+                    )
 
 
 def _max_upload_bytes() -> int | None:
@@ -81,15 +140,15 @@ def validate_document(
         expected_member = (
             "word/document.xml" if file_type == DOCX_MIME else "xl/workbook.xml"
         )
+        base_limit = limit if limit is not None else 50 * 1024 * 1024
+        max_uncompressed = max(1, int(base_limit)) * 8
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                names = set(archive.namelist())
-                if "[Content_Types].xml" not in names or expected_member not in names:
-                    raise DocumentValidationError(
-                        "Office document does not contain the expected XML parts"
-                    )
-                if any(info.flag_bits & 1 for info in archive.infolist()):
-                    raise DocumentValidationError("Encrypted Office documents are not supported")
+                validate_office_zip_archive(
+                    archive,
+                    max_uncompressed_bytes=max_uncompressed,
+                    expected_member=expected_member,
+                )
         except zipfile.BadZipFile as exc:
             raise DocumentValidationError("Invalid or corrupted Office document archive") from exc
         return file_type

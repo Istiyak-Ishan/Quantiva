@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
@@ -15,7 +15,12 @@ from app.ingestion.pipeline import IngestionPipeline
 from app.ingestion.types import DocumentChunkPayload
 from app.jobs.manager import JobContext, JobStage, LocalJobManager, get_local_job_manager
 from app.providers.interfaces.embedding import EmbeddingProvider
-from app.storage.models import Document, DocumentChunk, KnowledgeBase
+from app.storage.database import (
+    reconcile_knowledge_base_counters,
+    write_session_scope,
+)
+from app.storage.models import Document, DocumentChunk, IndexMetadata
+from app.storage.sparse_store import SQLiteSparseIndex
 
 EmbeddingResolver = Callable[[str], EmbeddingProvider | Awaitable[EmbeddingProvider]]
 FileLoader = Callable[[Document], bytes | Awaitable[bytes]]
@@ -33,10 +38,12 @@ class _DenseIngestionAdapter:
         vector_store: Any,
         collection_name: str,
         dimensions: int,
+        index_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self.vector_store = vector_store
         self.collection_name = collection_name
         self.dimensions = dimensions
+        self.index_metadata = index_metadata
 
     async def index_dense(
         self,
@@ -48,6 +55,7 @@ class _DenseIngestionAdapter:
             chunks,
             embeddings,
             metadata={"embedding_dimensions": self.dimensions},
+            index_metadata=self.index_metadata,
         )
 
 
@@ -96,12 +104,32 @@ class DocumentIngestionJobHandler:
                 document = session.get(Document, document_id)
                 if document is None:
                     raise KeyError(f"Document not found: {document_id}")
+                index_meta = session.scalar(
+                    select(IndexMetadata).where(
+                        IndexMetadata.knowledge_base_id == document.knowledge_base_id
+                    )
+                )
+                collection_name = (
+                    index_meta.vector_collection_name
+                    if index_meta is not None and index_meta.vector_collection_name
+                    else self.vector_store.collection_name(document.knowledge_base_id)
+                )
+                index_snapshot = (
+                    {
+                        "vector_collection_name": index_meta.vector_collection_name,
+                        "embedding_dimensions": int(index_meta.embedding_dimensions),
+                    }
+                    if index_meta is not None
+                    else None
+                )
                 values: dict[str, Any] = {
                     "id": document.id,
                     "knowledge_base_id": document.knowledge_base_id,
                     "filename": document.filename,
                     "file_type": document.file_type,
                     "original_rel_path": document.original_rel_path,
+                    "collection_name": collection_name,
+                    "index_metadata": index_snapshot,
                 }
                 session.expunge(document)
                 values["document"] = document
@@ -111,19 +139,24 @@ class DocumentIngestionJobHandler:
 
     async def _set_processing(self, document_id: str) -> None:
         def persist() -> None:
-            with self.session_factory() as session:
+            with write_session_scope(self.session_factory) as session:
                 document = session.get(Document, document_id)
                 if document is None:
                     raise KeyError(document_id)
                 document.status = "PROCESSING"
                 document.error_message = None
-                session.commit()
+                session.flush()
+                reconcile_knowledge_base_counters(
+                    session,
+                    document.knowledge_base_id,
+                    update_last_indexed=False,
+                )
 
         await asyncio.to_thread(persist)
 
     async def _persist_result(self, result) -> None:
         def persist() -> None:
-            with self.session_factory() as session:
+            with write_session_scope(self.session_factory) as session:
                 document = session.get(Document, result.document_id)
                 if document is None:
                     raise KeyError(result.document_id)
@@ -155,31 +188,12 @@ class DocumentIngestionJobHandler:
                 document.metadata_json = dict(result.metadata)
                 document.status = "READY"
                 document.error_message = None
-                knowledge_base = session.get(KnowledgeBase, result.knowledge_base_id)
-                if knowledge_base is not None:
-                    knowledge_base.document_count = int(
-                        session.scalar(
-                            select(func.count())
-                            .select_from(Document)
-                            .where(
-                                Document.knowledge_base_id == result.knowledge_base_id,
-                                Document.status == "READY",
-                            )
-                        )
-                        or 0
-                    )
-                    knowledge_base.chunk_count = int(
-                        session.scalar(
-                            select(func.count())
-                            .select_from(DocumentChunk)
-                            .where(
-                                DocumentChunk.knowledge_base_id
-                                == result.knowledge_base_id
-                            )
-                        )
-                        or 0
-                    )
-                session.commit()
+                session.flush()
+                reconcile_knowledge_base_counters(
+                    session,
+                    result.knowledge_base_id,
+                    update_last_indexed=True,
+                )
 
         await asyncio.to_thread(persist)
 
@@ -200,13 +214,18 @@ class DocumentIngestionJobHandler:
         )
 
         def purge() -> None:
-            with self.session_factory() as session:
+            with write_session_scope(self.session_factory) as session:
                 session.execute(
                     delete(DocumentChunk).where(
                         DocumentChunk.document_id == document_id
                     )
                 )
-                session.commit()
+                session.flush()
+                reconcile_knowledge_base_counters(
+                    session,
+                    knowledge_base_id,
+                    update_last_indexed=False,
+                )
 
         await asyncio.to_thread(purge)
 
@@ -226,7 +245,7 @@ class DocumentIngestionJobHandler:
             self.embedding_provider_resolver(knowledge_base_id)
         )
         dimensions = int(provider.get_dimensions())
-        collection_name = self.vector_store.collection_name(knowledge_base_id)
+        collection_name = values["collection_name"]
 
         async def cleanup() -> None:
             await self._cleanup_partial(
@@ -245,10 +264,22 @@ class DocumentIngestionJobHandler:
             self.vector_store,
             collection_name,
             dimensions,
+            index_metadata=values.get("index_metadata"),
         )
-        sparse_adapter = _SparseIngestionAdapter(
-            self.sparse_store,
-            knowledge_base_id,
+        # SQLiteSparseIndex is already kept synchronized by document_chunks
+        # AFTER INSERT/UPDATE/DELETE triggers when _persist_result commits.
+        # Skipping redundant manual index_chunks calls prevents duplicate
+        # FTS5 writes and write-lock contention.
+        use_trigger_sync = isinstance(self.sparse_store, SQLiteSparseIndex) or bool(
+            getattr(self.sparse_store, "maintained_by_triggers", False)
+        )
+        sparse_adapter = (
+            None
+            if use_trigger_sync
+            else _SparseIngestionAdapter(
+                self.sparse_store,
+                knowledge_base_id,
+            )
         )
         pipeline = self.pipeline_factory(
             provider,

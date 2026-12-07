@@ -517,12 +517,17 @@ def parse_docx(file_bytes: bytes) -> ParserOutput:
 
 def _parse_docx_xml_fallback(file_bytes: bytes) -> ParserOutput:
     """Best-effort extraction when python-docx is unavailable."""
+    from defusedxml.common import DefusedXmlException
+
     try:
-        import xml.etree.ElementTree as ET
+        import defusedxml.ElementTree as ET
         import zipfile
 
         with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
-            xml_content = archive.read("word/document.xml")
+            info = archive.getinfo("word/document.xml")
+            if info.file_size > 50 * 1024 * 1024:
+                raise DocumentValidationError("word/document.xml exceeds safe extraction limit")
+            xml_content = archive.read(info)
         tree = ET.fromstring(xml_content)
         paragraphs: list[str] = []
         for paragraph in tree.iter():
@@ -542,6 +547,10 @@ def _parse_docx_xml_fallback(file_bytes: bytes) -> ParserOutput:
             blocks=[ExtractedBlock(text=combined, page_number=1)],
             warnings=["python-docx unavailable; used XML fallback"],
         )
+    except DefusedXmlException as exc:
+        raise DocumentValidationError(f"Unsafe XML content rejected in DOCX: {exc}") from exc
+    except DocumentValidationError:
+        raise
     except Exception as exc:
         return ParserOutput(blocks=[], warnings=[f"DOCX fallback failed: {exc}"])
 

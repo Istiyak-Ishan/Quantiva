@@ -119,21 +119,18 @@ class CitationValidator:
         strip_invalid: bool = False,
     ) -> CitationValidationResult:
         chunks = [_normalise_chunk(value) for value in retrieved_chunks]
-        citations: list[StructuredCitation] = []
+        citations_by_index: dict[int, StructuredCitation] = {}
         phantom: list[int] = []
         unsupported: list[int] = []
-        invalid_markers: set[str] = set()
-        seen: set[int] = set()
+        invalid_spans: list[tuple[int, int]] = []
 
         for match in _CITATION_RE.finditer(answer_text or ""):
             index = int(match.group(1))
-            if index in seen:
-                continue
-            seen.add(index)
             marker = match.group(0)
             if index <= 0 or index > len(chunks):
-                phantom.append(index)
-                invalid_markers.add(marker)
+                if index not in phantom:
+                    phantom.append(index)
+                invalid_spans.append((match.start(), match.end()))
                 continue
 
             chunk = chunks[index - 1]
@@ -153,8 +150,9 @@ class CitationValidator:
             )
             valid = quote_verified or overlap >= self.minimum_overlap
             if not valid:
-                unsupported.append(index)
-                invalid_markers.add(marker)
+                if index not in unsupported:
+                    unsupported.append(index)
+                invalid_spans.append((match.start(), match.end()))
 
             metadata = chunk.metadata
             document_id = str(
@@ -174,29 +172,57 @@ class CitationValidator:
                 claim_tokens,
                 self.snippet_length,
             )
-            citations.append(
-                StructuredCitation(
+            current = StructuredCitation(
+                marker=marker,
+                index=index,
+                chunk_id=chunk.chunk_id,
+                document_id=document_id,
+                source_file=source_file,
+                page_number=page_number,
+                quote_snippet=quote_snippet,
+                lexical_overlap=round(overlap, 6),
+                quote_verified=quote_verified,
+                valid=valid,
+            )
+            existing = citations_by_index.get(index)
+            if existing is None:
+                citations_by_index[index] = current
+            else:
+                # Aggregate across repeated occurrences of the same [index]:
+                # an unsupported follow-up claim invalidates the citation, while
+                # a higher-scoring valid reuse refreshes the quote snippet.
+                combined_valid = existing.valid and current.valid
+                prefer_current = (
+                    (not current.valid and existing.valid)
+                    or (current.valid == existing.valid and current.lexical_overlap > existing.lexical_overlap)
+                )
+                chosen = current if prefer_current else existing
+                citations_by_index[index] = StructuredCitation(
                     marker=marker,
                     index=index,
-                    chunk_id=chunk.chunk_id,
-                    document_id=document_id,
-                    source_file=source_file,
-                    page_number=page_number,
-                    quote_snippet=quote_snippet,
-                    lexical_overlap=round(overlap, 6),
-                    quote_verified=quote_verified,
-                    valid=valid,
+                    chunk_id=chosen.chunk_id,
+                    document_id=chosen.document_id,
+                    source_file=chosen.source_file,
+                    page_number=chosen.page_number,
+                    quote_snippet=chosen.quote_snippet,
+                    lexical_overlap=chosen.lexical_overlap,
+                    quote_verified=existing.quote_verified or current.quote_verified,
+                    valid=combined_valid,
                 )
-            )
 
         sanitized = answer_text
-        if strip_invalid:
-            for marker in invalid_markers:
-                sanitized = sanitized.replace(marker, "")
+        if strip_invalid and invalid_spans:
+            parts: list[str] = []
+            cursor = 0
+            for start, end in invalid_spans:
+                parts.append(answer_text[cursor:start])
+                cursor = end
+            parts.append(answer_text[cursor:])
+            sanitized = "".join(parts)
             sanitized = re.sub(r"[ \t]{2,}", " ", sanitized)
 
         return CitationValidationResult(
-            citations=citations,
+            citations=list(citations_by_index.values()),
             phantom_citations=phantom,
             unsupported_citations=unsupported,
             sanitized_answer=sanitized,

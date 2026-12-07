@@ -236,6 +236,8 @@ def initialize_fts5_schema(bind: Engine) -> None:
 class SQLiteSparseIndex(SparseIndexRepository):
     """Thread-safe async facade over SQLite's built-in FTS5 BM25 engine."""
 
+    maintained_by_triggers: bool = True
+
     def __init__(self, bind: Engine | None = None) -> None:
         if bind is None:
             from app.storage.database import engine
@@ -243,7 +245,6 @@ class SQLiteSparseIndex(SparseIndexRepository):
             bind = engine
         self.bind = bind
         self._lock = threading.RLock()
-        initialize_fts5_schema(self.bind)
 
     async def _run(self, operation):
         def locked():

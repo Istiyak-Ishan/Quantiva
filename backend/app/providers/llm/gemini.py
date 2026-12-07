@@ -32,6 +32,69 @@ from app.providers.interfaces.types import (
 )
 
 
+_UNSUPPORTED_GEMINI_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additional_properties",
+        "$schema",
+        "$id",
+    }
+)
+
+
+def _sanitize_gemini_schema(node: Any) -> Any:
+    """Strip JSON Schema keywords unsupported by Gemini's OpenAPI subset."""
+    if isinstance(node, list):
+        return [_sanitize_gemini_schema(item) for item in node]
+    if isinstance(node, dict):
+        return {
+            key: _sanitize_gemini_schema(value)
+            for key, value in node.items()
+            if key not in _UNSUPPORTED_GEMINI_SCHEMA_KEYS
+        }
+    return node
+
+
+def _extract_tool_call_requests(obj: Any) -> list[ToolCallRequest]:
+    """Extract ToolCallRequest objects while preserving part thought_signatures."""
+    requests: list[ToolCallRequest] = []
+    candidates = getattr(obj, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            fc = getattr(part, "function_call", None)
+            if fc is None:
+                continue
+            call_id = getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:12]}"
+            thought_sig = getattr(part, "thought_signature", None)
+            metadata: dict[str, Any] = {}
+            if thought_sig is not None:
+                metadata["thought_signature"] = thought_sig
+            requests.append(
+                ToolCallRequest(
+                    id=call_id,
+                    name=fc.name,
+                    arguments=dict(getattr(fc, "args", None) or {}),
+                    provider_metadata=metadata,
+                )
+            )
+    if requests:
+        return requests
+
+    if getattr(obj, "function_calls", None):
+        for call in obj.function_calls:
+            call_id = getattr(call, "id", None) or f"call_{uuid.uuid4().hex[:12]}"
+            requests.append(
+                ToolCallRequest(
+                    id=call_id,
+                    name=call.name,
+                    arguments=dict(getattr(call, "args", None) or {}),
+                )
+            )
+    return requests
+
+
 class GeminiLLMProvider(LLMProvider):
     """Google Gemini adapter implementing the unified LLMProvider interface."""
 
@@ -84,12 +147,25 @@ class GeminiLLMProvider(LLMProvider):
                     parts.append(types.Part.from_text(text=msg.content))
                 if msg.tool_calls:
                     for tc in msg.tool_calls:
-                        parts.append(
-                            types.Part.from_function_call(
-                                name=tc.name,
-                                args=tc.arguments or {},
+                        thought_sig = (tc.provider_metadata or {}).get("thought_signature")
+                        if thought_sig is not None:
+                            parts.append(
+                                types.Part(
+                                    function_call=types.FunctionCall(
+                                        id=tc.id or None,
+                                        name=tc.name,
+                                        args=tc.arguments or {},
+                                    ),
+                                    thought_signature=thought_sig,
+                                )
                             )
-                        )
+                        else:
+                            parts.append(
+                                types.Part.from_function_call(
+                                    name=tc.name,
+                                    args=tc.arguments or {},
+                                )
+                            )
                 if not parts:
                     parts.append(types.Part.from_text(text=""))
                 contents.append(types.Content(role="model", parts=parts))
@@ -129,7 +205,9 @@ class GeminiLLMProvider(LLMProvider):
 
         if effective_cfg.response_json_schema:
             gen_kwargs["response_mime_type"] = "application/json"
-            gen_kwargs["response_schema"] = effective_cfg.response_json_schema
+            gen_kwargs["response_schema"] = _sanitize_gemini_schema(
+                effective_cfg.response_json_schema
+            )
 
         if system_instruction:
             gen_kwargs["system_instruction"] = system_instruction
@@ -139,7 +217,7 @@ class GeminiLLMProvider(LLMProvider):
                 types.FunctionDeclaration(
                     name=td.name,
                     description=td.description,
-                    parameters=td.parameters_json_schema,  # type: ignore[arg-type]
+                    parameters=_sanitize_gemini_schema(td.parameters_json_schema),  # type: ignore[arg-type]
                 )
                 for td in tools
             ]
@@ -196,18 +274,8 @@ class GeminiLLMProvider(LLMProvider):
                 text_parts = [p.text for p in parts if getattr(p, "text", None)]
                 content = "".join(text_parts)
 
-        # Extract tool calls
-        tool_calls: list[ToolCallRequest] = []
-        if getattr(response, "function_calls", None):
-            for call in response.function_calls:
-                call_id = getattr(call, "id", None) or f"call_{uuid.uuid4().hex[:12]}"
-                tool_calls.append(
-                    ToolCallRequest(
-                        id=call_id,
-                        name=call.name,
-                        arguments=dict(call.args or {}),
-                    )
-                )
+        # Extract tool calls (preserving thought_signature when present)
+        tool_calls: list[ToolCallRequest] = _extract_tool_call_requests(response)
 
         # Extract finish reason
         finish_reason = "stop"
@@ -272,26 +340,30 @@ class GeminiLLMProvider(LLMProvider):
                             s = str(raw_fr).lower()
                             last_finish_reason = s.split(".")[-1] if "." in s else s
 
-                # Yield function calls if present in chunk
-                if getattr(chunk, "function_calls", None):
+                # Yield function calls if present in chunk (preserving thought_signature)
+                chunk_calls = _extract_tool_call_requests(chunk)
+                if chunk_calls:
                     last_finish_reason = "tool_calls"
-                    for call in chunk.function_calls:
-                        call_id = getattr(call, "id", None) or f"call_{uuid.uuid4().hex[:12]}"
+                    for tc in chunk_calls:
                         yield LLMStreamChunk(
-                            tool_call_delta=ToolCallRequest(
-                                id=call_id,
-                                name=call.name,
-                                arguments=dict(call.args or {}),
-                            ),
+                            tool_call_delta=tc,
                             is_final=False,
                         )
 
-                # Yield text delta
+                # Yield text delta without triggering SDK non-text-part warnings
                 text = ""
-                try:
-                    text = chunk.text or ""
-                except Exception:
-                    pass
+                if getattr(chunk, "candidates", None) and chunk.candidates[0].content:
+                    parts = chunk.candidates[0].content.parts or []
+                    text = "".join(
+                        p.text
+                        for p in parts
+                        if getattr(p, "text", None) and not getattr(p, "thought", False)
+                    )
+                else:
+                    try:
+                        text = chunk.text or ""
+                    except Exception:
+                        pass
                 if text:
                     yield LLMStreamChunk(delta_text=text, is_final=False)
 

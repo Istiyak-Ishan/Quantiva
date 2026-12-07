@@ -27,6 +27,7 @@ from app.providers.interfaces.reranker import RerankerProvider
 from app.providers.registry import ProviderRegistry
 from app.storage.file_store import LocalFileStore
 from app.storage.local_cache import LocalCache
+from app.storage.sparse_store import SQLiteSparseIndex
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ class ApplicationContext:
         # Singletons
         self._provider_registry = ProviderRegistry(self._settings)
         self._vector_client: Any | None = None
+        self._sparse_index: SQLiteSparseIndex | None = None
         self._file_store: LocalFileStore | None = None
         self._local_cache: LocalCache | None = None
 
@@ -104,6 +106,21 @@ class ApplicationContext:
             self._vector_client = client
             logger.info("Embedded vector client registered with ApplicationContext.")
 
+    def get_sparse_index(self) -> SQLiteSparseIndex:
+        """Return the singleton SQLite FTS5 sparse index repository."""
+        with self._lock:
+            if self._sparse_index is None:
+                from app.storage.database import engine as local_database_engine
+
+                self._sparse_index = SQLiteSparseIndex(local_database_engine)
+            return self._sparse_index
+
+    def set_sparse_index(self, sparse_index: SQLiteSparseIndex) -> None:
+        """Register the singleton SQLite FTS5 sparse index repository."""
+        with self._lock:
+            self._sparse_index = sparse_index
+            logger.info("SQLite FTS5 sparse index registered with ApplicationContext.")
+
     def close_vector_client(self) -> None:
         """Close the vector client if it exposes a close() method."""
         with self._lock:
@@ -135,6 +152,9 @@ class ApplicationContext:
             if self._is_closed:
                 return
             self.close_vector_client()
+            self._sparse_index = None
+            self._local_cache = None
+            self._file_store = None
             self._provider_registry.clear_cache()
             self._is_closed = True
             self._is_started = False
@@ -166,6 +186,11 @@ def get_file_store() -> LocalFileStore:
 def get_local_cache() -> LocalCache:
     """Convenience helper returning the global LocalCache."""
     return get_application_context().get_local_cache()
+
+
+def get_sparse_index() -> SQLiteSparseIndex:
+    """FastAPI dependency returning the singleton SQLiteSparseIndex."""
+    return get_application_context().get_sparse_index()
 
 
 def reset_application_context() -> None:

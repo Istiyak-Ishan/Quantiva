@@ -146,6 +146,7 @@ class KnowledgeBaseReindexJobHandler:
                 metadata.embedding_model_name = provider.model_name()
                 metadata.embedding_dimensions = provider.get_dimensions()
                 metadata.vector_count = vector_count
+                metadata.sparse_count = vector_count
                 metadata.needs_reindex = False
                 metadata.last_indexed_at = datetime.now(timezone.utc)
                 knowledge_base.embedding_config_id = embedding_config_id

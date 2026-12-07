@@ -38,6 +38,7 @@ from app.core.model_studio import (
     get_model_studio_service,
     reset_model_studio_service,
 )
+from app.core.prompts import SystemPrompts
 from app.core.orchestrator import (
     DEFAULT_DIRECT_RAG_SYSTEM_PROMPT,
     OrchestratedDataAnalystAgent,
@@ -53,6 +54,7 @@ from app.core.orchestrator import (
 
 __all__ = [
     "DEFAULT_DIRECT_RAG_SYSTEM_PROMPT",
+    "SystemPrompts",
     "AffectedKnowledgeBase",
     "ApplicationContext",
     "DocumentSummary",

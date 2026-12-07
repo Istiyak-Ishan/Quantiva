@@ -160,13 +160,12 @@ def deduplicate_blocks(blocks: Iterable[ExtractedBlock]) -> list[ExtractedBlock]
     makes keyword search return the same passage twice.
     """
     block_list = list(blocks)
-    table_texts = [
-        cell_text
-        for block in block_list
-        if block.block_type == "table"
-        for cell_text in [_table_cell_text(block.text)]
-        if cell_text
-    ]
+    tables_by_page: dict[int | None, list[str]] = {}
+    for block in block_list:
+        if block.block_type == "table":
+            cell_text = _table_cell_text(block.text)
+            if cell_text:
+                tables_by_page.setdefault(block.page_number, []).append(cell_text)
 
     kept: list[ExtractedBlock] = []
     seen: set[str] = set()
@@ -174,12 +173,17 @@ def deduplicate_blocks(blocks: Iterable[ExtractedBlock]) -> list[ExtractedBlock]
         normalized = _normalise_for_compare(block.text)
         if not normalized or normalized in seen:
             continue
-        if block.block_type == "text" and any(
-            len(table_text) >= 20
-            and (normalized in table_text or table_text in normalized)
-            for table_text in table_texts
+        same_page_tables = tables_by_page.get(block.page_number, ())
+        if (
+            block.block_type == "text"
+            and len(normalized) >= 25
+            and any(
+                len(table_text) >= 25
+                and (normalized in table_text or table_text in normalized)
+                for table_text in same_page_tables
+            )
         ):
-            # The structured table block already represents this content.
+            # The structured table block on this same page already represents this content.
             continue
         seen.add(normalized)
         kept.append(block)

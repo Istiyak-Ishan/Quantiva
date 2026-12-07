@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.storage.database import write_session_scope
 from app.storage.models import (
     Document,
     DocumentChunk,
@@ -234,12 +235,17 @@ class LocalJobManager:
         self._persistence_lock = asyncio.Lock()
         self._started = False
         self._stopping = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._idle = asyncio.Event()
         self._idle.set()
 
     @property
     def is_started(self) -> bool:
         return self._started
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        return self._loop
 
     @property
     def active_job_ids(self) -> tuple[str, ...]:
@@ -251,8 +257,11 @@ class LocalJobManager:
             raise ValueError("job_type is required")
         self._handlers[normalized] = handler
 
-    async def _database(self, operation: Callable[[Session], _T]) -> _T:
+    async def _database(self, operation: Callable[[Session], _T], *, write: bool = True) -> _T:
         def run() -> _T:
+            if write:
+                with write_session_scope(self.session_factory) as session:
+                    return operation(session)
             with self.session_factory() as session:
                 return operation(session)
 
@@ -277,6 +286,7 @@ class LocalJobManager:
     async def start(self) -> None:
         if self._started:
             return
+        self._loop = asyncio.get_running_loop()
         if getattr(self.executor, "_shutdown", False):
             self.executor = ThreadPoolExecutor(
                 max_workers=self.cpu_workers,
@@ -296,6 +306,7 @@ class LocalJobManager:
 
     async def stop(self, timeout_seconds: float = 5.0) -> None:
         if not self._started:
+            self._loop = None
             self.executor.shutdown(wait=False, cancel_futures=True)
             return
         self._stopping = True
@@ -318,6 +329,7 @@ class LocalJobManager:
             logger.warning("Local worker tasks did not exit within shutdown deadline")
         self._workers.clear()
         self._started = False
+        self._loop = None
         self.executor.shutdown(wait=False, cancel_futures=True)
 
     async def submit(
@@ -405,7 +417,7 @@ class LocalJobManager:
                 session.expunge(job)
             return job
 
-        return await self._database(load)
+        return await self._database(load, write=False)
 
     async def wait_for_job(
         self,
@@ -489,7 +501,7 @@ class LocalJobManager:
                 )
             )
 
-        return await self._database(load)
+        return await self._database(load, write=False)
 
     async def _worker(self, worker_index: int) -> None:
         while True:
@@ -658,11 +670,19 @@ class LocalJobManager:
         status: str,
         error_message: str | None,
     ) -> None:
+        from app.storage.database import reconcile_knowledge_base_counters
+
         def persist(session: Session) -> None:
             document = session.get(Document, document_id)
             if document is not None:
                 document.status = status
                 document.error_message = error_message
+                session.flush()
+                reconcile_knowledge_base_counters(
+                    session,
+                    document.knowledge_base_id,
+                    update_last_indexed=False,
+                )
                 session.commit()
 
         await self._database(persist)
@@ -718,6 +738,15 @@ class LocalJobManager:
                         DocumentChunk.document_id.in_(tuple(documents))
                     )
                 )
+                session.flush()
+                from app.storage.database import reconcile_knowledge_base_counters
+
+                for kb_id in {doc.knowledge_base_id for doc in documents.values()}:
+                    reconcile_knowledge_base_counters(
+                        session,
+                        kb_id,
+                        update_last_indexed=False,
+                    )
 
             shadow_collections = [
                 str(job.payload_json.get("shadow_collection"))

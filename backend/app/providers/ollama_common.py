@@ -1,4 +1,4 @@
-﻿"""
+"""
 app/providers/ollama_common.py
 ──────────────────────────────────────────────────────────────────────────────
 Shared helpers for the Ollama LLM, embedding, and runtime-management adapters.
@@ -22,6 +22,7 @@ from app.providers.interfaces.exceptions import (
     ProviderRateLimitError,
 )
 from app.providers.interfaces.types import GenerationConfig
+from app.security.url_validation import validate_provider_base_url
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
@@ -29,9 +30,14 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 _MAX_ERROR_BODY_CHARS = 600
 
 
-def normalize_base_url(base_url: str | None) -> str:
-    """Return a canonical Ollama base URL without a trailing slash."""
-    return (base_url or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
+def normalize_base_url(
+    base_url: str | None,
+    *,
+    allow_loopback: bool = True,
+) -> str:
+    """Validate and return a canonical Ollama base URL without a trailing slash."""
+    candidate = base_url if base_url is not None and base_url.strip() else DEFAULT_OLLAMA_BASE_URL
+    return validate_provider_base_url(candidate, allow_loopback=allow_loopback)
 
 
 def daemon_unreachable_message(base_url: str) -> str:

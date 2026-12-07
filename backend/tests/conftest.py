@@ -32,7 +32,7 @@ TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
 
 from app.db.database import Base
 from app.core.dependencies import get_db
-from app.main import app
+from app.main import app, build_legacy_cloud_router
 
 test_engine = create_async_engine(TEST_DB_URL, echo=False)
 
@@ -63,6 +63,15 @@ async def client(db_session):
     async def _override_get_db():
         yield db_session
 
+    original_routes = list(app.router.routes)
+    cloud_router = build_legacy_cloud_router()
+    # Mount legacy SaaS routes ahead of desktop routes for legacy cloud integration tests.
+    app.include_router(cloud_router)
+    cloud_route_count = len(app.router.routes) - len(original_routes)
+    if cloud_route_count > 0:
+        added_routes = app.router.routes[-cloud_route_count:]
+        app.router.routes[:] = added_routes + original_routes
+
     app.dependency_overrides[get_db] = _override_get_db
 
     with (
@@ -75,6 +84,7 @@ async def client(db_session):
             yield ac
 
     app.dependency_overrides.clear()
+    app.router.routes[:] = original_routes
 
 @pytest_asyncio.fixture
 async def auth_token(client):

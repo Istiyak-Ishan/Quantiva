@@ -240,12 +240,36 @@ class TestPerKnowledgeBaseEmbedding:
             embedding_provider="gemini",
             embedding_model_name="gemini-embedding-001",
             embedding_dimensions=768,
+            base_url="https://custom-proxy.local/v1",
+            api_key="kb-secret-key-1",
         )
+
+        embed_cfg = meta.to_embedding_config()
+        assert embed_cfg.base_url == "https://custom-proxy.local/v1"
+        assert embed_cfg.api_key == "kb-secret-key-1"
 
         provider = registry.get_knowledge_base_embedding_provider(meta)
         assert isinstance(provider, GeminiEmbeddingProvider)
         assert provider.model_name() == "gemini-embedding-001"
         assert provider.get_dimensions() == 768
+
+        # Cache key distinguishes API keys even for identical provider/model/dims/base_url
+        meta_other_key = IndexMetadata(
+            knowledge_base_id="kb-67890",
+            embedding_provider="gemini",
+            embedding_model_name="gemini-embedding-001",
+            embedding_dimensions=768,
+            base_url="https://custom-proxy.local/v1",
+            api_key="kb-secret-key-2",
+        )
+        provider_other = registry.get_knowledge_base_embedding_provider(meta_other_key)
+        assert provider_other is not provider
+
+    def test_default_embedding_config_uses_384_dims_for_multilingual_e5_small(self):
+        registry = ProviderRegistry()
+        cfg = registry.get_embedding_config()
+        assert cfg.model == "intfloat/multilingual-e5-small"
+        assert cfg.dimensions == 384
 
 
 class TestRerankerSelection:

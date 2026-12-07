@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/providers/test_gemini_provider.py
 ──────────────────────────────────────────────────────────────────────────────
 Comprehensive unit tests for Gemini LLM and Embedding provider adapters.
@@ -161,6 +161,68 @@ class TestGeminiLLMProvider:
         gemini_cfg = mock_sdk.aio.models.generate_content.call_args.kwargs["config"]
         assert gemini_cfg.tools is not None
         assert gemini_cfg.automatic_function_calling.disable is True
+
+    @pytest.mark.asyncio
+    async def test_tool_schema_strips_additional_properties_and_roundtrips_thought_signature(
+        self, provider, mock_sdk
+    ):
+        sig = b"sig-bytes-123"
+        fc_part = types.Part(
+            function_call=types.FunctionCall(
+                id="call_sig_1",
+                name="search_docs",
+                args={"query": "assets"},
+            ),
+            thought_signature=sig,
+        )
+        mock_sdk.aio.models.generate_content.return_value = types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[fc_part]),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ]
+        )
+
+        tools = [
+            ToolDefinition(
+                name="search_docs",
+                description="Search docs",
+                parameters_json_schema={
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            )
+        ]
+
+        res1 = await provider.generate(
+            [ChatMessage(role=ChatRole.USER, content="Find assets")],
+            tools=tools,
+        )
+        assert len(res1.tool_calls) == 1
+        assert res1.tool_calls[0].provider_metadata.get("thought_signature") == sig
+        cfg1 = mock_sdk.aio.models.generate_content.call_args.kwargs["config"]
+        decl_dump = cfg1.tools[0].function_declarations[0].parameters.model_dump(exclude_none=True)
+        assert "additionalProperties" not in decl_dump
+        assert "additional_properties" not in decl_dump
+
+        mock_sdk.aio.models.generate_content.return_value = make_gemini_response("Done.")
+        await provider.generate(
+            [
+                ChatMessage(role=ChatRole.USER, content="Find assets"),
+                ChatMessage(role=ChatRole.ASSISTANT, tool_calls=res1.tool_calls),
+                ChatMessage(
+                    role=ChatRole.TOOL,
+                    tool_result=ToolCallResult(tool_call_id="call_sig_1", name="search_docs", content="{}"),
+                ),
+            ],
+            tools=tools,
+        )
+        sent_contents = mock_sdk.aio.models.generate_content.call_args.kwargs["contents"]
+        assert sent_contents[1].parts[0].thought_signature == sig
 
     @pytest.mark.asyncio
     async def test_generate_with_tool_result_in_history(self, provider, mock_sdk):

@@ -1,20 +1,35 @@
 import json
 import os
+import secrets
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from platformdirs import user_data_dir
-from pydantic import field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 _backend_dir = Path(__file__).resolve().parent.parent
-_env_files = [
-    _backend_dir / ".env",
-    _backend_dir.parent / ".env",
-    Path(".env")
-]
+_env_files: list[Path] = (
+    []
+    if getattr(sys, "frozen", False)
+    else [
+        _backend_dir / ".env",
+        _backend_dir.parent / ".env",
+        Path(".env"),
+    ]
+)
+
+
+def _resolve_env_files() -> list[str] | None:
+    """Return existing dotenv paths in dev mode, or None when running frozen."""
+    if getattr(sys, "frozen", False):
+        return None
+    existing = [str(p) for p in _env_files if p.exists()]
+    return existing or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,15 +195,19 @@ class Settings(BaseSettings):
     # ── Data Stores ───────────────────────────────────────────────────────────
     DATABASE_URL: str = "postgresql+asyncpg://quantiva_user:quantiva_password@localhost:5432/quantiva_db"
     REDIS_URL: str = "redis://localhost:6379/0"
+    QDRANT_MODE: Literal["embedded", "remote"] = "embedded"
     QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_API_KEY: str | None = None
     S3_ENDPOINT_URL: str = "http://localhost:9090"
     AWS_ACCESS_KEY_ID: str = "test"
     AWS_SECRET_ACCESS_KEY: str = "test"
     AWS_DEFAULT_REGION: str = "us-east-1"
 
-    # ── Secrets ───────────────────────────────────────────────────────────────
-    GOOGLE_API_KEY: str = "your-dev-google-api-key"
-    SECRET_KEY: str = "dev-secret-key-quantiva-change-in-prod"
+    # ── Secrets & Desktop IPC Auth ────────────────────────────────────────────
+    GOOGLE_API_KEY: str | None = None
+    SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+    QUANTIVA_IPC_TOKEN: str | None = None
+    QUANTIVA_ALLOW_INSECURE_DEV: bool = False
 
     # ── Langfuse — LLM Observability ──────────────────────────────────────────
     # Optional: gracefully degrades if not set.  When all three vars are
@@ -200,6 +219,7 @@ class Settings(BaseSettings):
     # ── App metadata ──────────────────────────────────────────────────────────
     APP_ENV: str = "development"   # development | staging | production
     APP_VERSION: str = "1.0.0"
+    QUANTIVA_SERVER_MODE: str = "desktop"  # desktop | web | cloud
     CORS_ORIGINS: list[str] = ["http://localhost:3000"]
     ACCESS_TOKEN_MINUTES: int = 30
     REFRESH_TOKEN_DAYS: int = 7
@@ -227,6 +247,7 @@ class Settings(BaseSettings):
 
     # ── In-process local model providers (sentence-transformers) ─────────────
     LOCAL_EMBEDDING_MODEL: str = "intfloat/multilingual-e5-small"
+    LOCAL_EMBEDDING_DIMENSIONS: int = 384
     LOCAL_RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     MODEL_DEVICE: str = "auto"  # auto | cpu | cuda | cuda:N | mps
     HF_OFFLINE: bool = False
@@ -237,7 +258,7 @@ class Settings(BaseSettings):
     OCR_ENABLED: bool = True
     OCR_TESSERACT_CMD: str | None = None
     OCR_LANGUAGES: str = "eng"
-    OCR_DPI: int = 200
+    OCR_DPI: int = 250
     OCR_MIN_TEXT_CHARS: int = 30
     # Ingestion watchdog: a row may not stay "processing" forever when no
     # worker exists or the task dies without writing a terminal status.
@@ -255,6 +276,9 @@ class Settings(BaseSettings):
     # Optional operator-configured prices. Unknown prices stay null, never fake zero.
     LLM_INPUT_USD_PER_MILLION: float | None = None
     LLM_OUTPUT_USD_PER_MILLION: float | None = None
+    # Bounded conversation history window sent to LLM/agent context.
+    CHAT_HISTORY_MAX_MESSAGES: int = 20
+    CHAT_HISTORY_MAX_CHARS: int = 24000
 
     @property
     def embedding_collection(self) -> str:
@@ -308,6 +332,14 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ORIGINS must contain exact HTTP(S) origins without paths or wildcards")
         return origins
 
+    @field_validator("GOOGLE_API_KEY", "QUANTIVA_IPC_TOKEN", mode="before")
+    @classmethod
+    def normalize_optional_secret(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped or None
+
     @model_validator(mode="after")
     def production_security(self):
         self.QUANTIVA_DATA_DIR = ensure_data_directories(
@@ -320,8 +352,22 @@ class Settings(BaseSettings):
                 raise ValueError("Explicit HTTPS frontend origins are required outside development")
         return self
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Ignore all .env files when running as a frozen desktop binary.
+        if getattr(sys, "frozen", False):
+            return init_settings, env_settings, file_secret_settings
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
     model_config = SettingsConfigDict(
-        env_file=[str(p) for p in _env_files if p.exists()] or ".env",
+        env_file=_resolve_env_files(),
         env_file_encoding="utf-8",
         env_ignore_empty=True,
         hide_input_in_errors=True,

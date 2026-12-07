@@ -205,7 +205,7 @@ class LocalWeightDownloadRequest(BaseModel):
 # ── LLM Configuration Endpoints ───────────────────────────────────────────────
 
 @router.get("/llm", response_model=list[LLMConfigResponse], summary="List LLM Configurations")
-async def list_llm_configs(
+def list_llm_configs(
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> list[LLMConfigResponse]:
     service.ensure_presets()
@@ -219,7 +219,7 @@ async def list_llm_configs(
     status_code=status.HTTP_201_CREATED,
     summary="Create LLM Configuration",
 )
-async def create_llm_config(
+def create_llm_config(
     payload: LLMConfigCreate,
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> LLMConfigResponse:
@@ -231,7 +231,7 @@ async def create_llm_config(
 
 
 @router.put("/llm/{id}", response_model=LLMConfigResponse, summary="Update LLM Configuration")
-async def update_llm_config(
+def update_llm_config(
     id: str,
     payload: LLMConfigUpdate,
     service: ModelStudioService = Depends(get_model_studio_service),
@@ -246,7 +246,7 @@ async def update_llm_config(
 
 
 @router.delete("/llm/{id}", summary="Delete LLM Configuration")
-async def delete_llm_config(
+def delete_llm_config(
     id: str,
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> dict[str, Any]:
@@ -291,7 +291,7 @@ async def test_llm_connection(
 # ── Embedding Configuration Endpoints ─────────────────────────────────────────
 
 @router.get("/embeddings", response_model=list[EmbeddingConfigResponse], summary="List Embedding Configurations")
-async def list_embedding_configs(
+def list_embedding_configs(
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> list[EmbeddingConfigResponse]:
     service.ensure_presets()
@@ -305,7 +305,7 @@ async def list_embedding_configs(
     status_code=status.HTTP_201_CREATED,
     summary="Create Embedding Configuration",
 )
-async def create_embedding_config(
+def create_embedding_config(
     payload: EmbeddingConfigCreate,
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> EmbeddingConfigResponse:
@@ -317,7 +317,7 @@ async def create_embedding_config(
 
 
 @router.put("/embeddings/{id}", response_model=EmbeddingConfigResponse, summary="Update Embedding Configuration")
-async def update_embedding_config(
+def update_embedding_config(
     id: str,
     payload: EmbeddingConfigUpdate,
     service: ModelStudioService = Depends(get_model_studio_service),
@@ -332,7 +332,7 @@ async def update_embedding_config(
 
 
 @router.delete("/embeddings/{id}", summary="Delete Embedding Configuration")
-async def delete_embedding_config(
+def delete_embedding_config(
     id: str,
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> dict[str, Any]:

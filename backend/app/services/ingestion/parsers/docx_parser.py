@@ -13,9 +13,11 @@ def parse_docx(file_bytes: bytes) -> List[Dict[str, Any]]:
         doc = docx.Document(io.BytesIO(file_bytes))
     except Exception:
         # Fallback to basic text extraction via zip/xml if docx fails
+        from defusedxml.common import DefusedXmlException
+
         try:
             import zipfile
-            import xml.etree.ElementTree as ET
+            import defusedxml.ElementTree as ET
             with zipfile.ZipFile(io.BytesIO(file_bytes)) as z:
                 xml_content = z.read("word/document.xml")
                 tree = ET.fromstring(xml_content)
@@ -23,6 +25,8 @@ def parse_docx(file_bytes: bytes) -> List[Dict[str, Any]]:
                 combined = " ".join(texts).strip()
                 if combined:
                     return [{"text": combined, "page": 1, "block_type": "text"}]
+        except DefusedXmlException:
+            raise
         except Exception:
             pass
         return blocks

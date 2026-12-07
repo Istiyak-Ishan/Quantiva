@@ -18,6 +18,7 @@ Key Architectural Invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from collections.abc import Callable
@@ -135,12 +136,16 @@ class IndexMetadata:
     collection_name: str | None = None
     created_at: str | None = None
     distance_metric: str = "cosine"
+    base_url: str | None = None
+    api_key: str | None = None
 
     def to_embedding_config(self) -> EmbeddingConfig:
         return EmbeddingConfig(
             provider=self.embedding_provider,
             model=self.embedding_model_name,
             dimensions=self.embedding_dimensions,
+            base_url=self.base_url,
+            api_key=self.api_key,
         )
 
 
@@ -164,8 +169,8 @@ class ProviderRegistry:
         self._active_reranker: RerankerProvider | None = None
 
         # Per-knowledge-base embedding provider cache
-        # Key: (normalized_provider, model_name, dimensions, base_url)
-        self._kb_embedding_cache: dict[tuple[str, str, int, str | None], EmbeddingProvider] = {}
+        # Key: (normalized_provider, model_name, dimensions, base_url, api_key_digest)
+        self._kb_embedding_cache: dict[tuple[str, str, int, str | None, str], EmbeddingProvider] = {}
 
         # Custom factory overrides (useful for plugins or test doubles)
         self._custom_llm_factories: dict[str, Callable[[LLMConfig], LLMProvider]] = {}
@@ -192,10 +197,23 @@ class ProviderRegistry:
 
     def _build_default_embedding_config(self) -> EmbeddingConfig:
         """Construct default embedding config from application settings."""
+        model = getattr(
+            self._settings,
+            "LOCAL_EMBEDDING_MODEL",
+            "intfloat/multilingual-e5-small",
+        )
+        default_dims = (
+            384
+            if ("e5-small" in model or "MiniLM" in model or "bge-small" in model)
+            else 768
+        )
+        dimensions = getattr(self._settings, "LOCAL_EMBEDDING_DIMENSIONS", None)
+        if dimensions is None:
+            dimensions = default_dims
         return EmbeddingConfig(
             provider=ProviderType.SENTENCE_TRANSFORMERS,
-            model=getattr(self._settings, "LOCAL_EMBEDDING_MODEL", "intfloat/multilingual-e5-small"),
-            dimensions=getattr(self._settings, "EMBEDDING_DIMENSIONS", 768),
+            model=model,
+            dimensions=int(dimensions),
             device=getattr(self._settings, "MODEL_DEVICE", "auto"),
         )
 
@@ -289,11 +307,17 @@ class ProviderRegistry:
                 embed_config = kb_config
 
             provider_name = embed_config.normalized_provider()
+            key_digest = (
+                hashlib.sha256(embed_config.api_key.encode("utf-8")).hexdigest()
+                if embed_config.api_key
+                else ""
+            )
             key = (
                 provider_name,
                 embed_config.model,
                 int(embed_config.dimensions or 0),
                 embed_config.base_url,
+                key_digest,
             )
             if key not in self._kb_embedding_cache:
                 self._kb_embedding_cache[key] = self.create_embedding_provider(embed_config)

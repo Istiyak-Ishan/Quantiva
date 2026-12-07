@@ -546,6 +546,7 @@ class OllamaLLMProvider(LLMProvider):
             self._client = httpx.AsyncClient(
                 transport=self._transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
         return self._client
@@ -1118,7 +1119,10 @@ class OllamaRuntimeManager:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(transport=self._transport)
+            self._client = httpx.AsyncClient(
+                transport=self._transport,
+                follow_redirects=False,
+            )
             self._owns_client = True
         return self._client
 

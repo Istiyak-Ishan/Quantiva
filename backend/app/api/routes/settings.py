@@ -5,9 +5,11 @@ FastAPI routes for Retrieval Settings, Storage & Backup Operations (Prompt P4.3)
 """
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
 import shutil
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,12 +22,19 @@ from app.core.model_studio import (
 )
 from app.storage.backup import (
     create_backup,
+    create_backup_async,
     migrate_data_directory,
+    migrate_data_directory_async,
     restore_backup,
+    restore_backup_async,
     verify_backup_archive,
 )
 from app.storage.database import SessionLocal
 from app.storage.models import Document
+
+_DEFAULT_CREATE_BACKUP = create_backup
+_DEFAULT_MIGRATE_DATA_DIRECTORY = migrate_data_directory
+_DEFAULT_RESTORE_BACKUP = restore_backup
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +57,14 @@ class RetrievalConfigResponse(BaseModel):
     enable_reranking: bool = True
     reranker_provider: str | None = None
     reranker_model: str | None = None
+    reranker_base_url: str | None = None
+    reranker_has_api_key: bool = False
     final_top_k: int = 8
     enable_agentic_mode: bool = True
     max_agent_iterations: int = 5
+    enable_python_sandbox: bool = True
+    enable_data_analyst: bool = True
+    citation_strictness: Literal["strict", "balanced", "lenient"] = "strict"
     is_default: bool = True
 
 
@@ -65,9 +79,16 @@ class RetrievalConfigUpdate(BaseModel):
     enable_reranking: bool | None = None
     reranker_provider: str | None = None
     reranker_model: str | None = None
+    reranker_base_url: str | None = None
+    reranker_api_key: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
     final_top_k: int | None = Field(default=None, ge=1)
     enable_agentic_mode: bool | None = None
     max_agent_iterations: int | None = Field(default=None, ge=1)
+    enable_python_sandbox: bool | None = None
+    enable_data_analyst: bool | None = None
+    citation_strictness: Literal["strict", "balanced", "lenient"] | None = None
 
 
 class StorageStatusResponse(BaseModel):
@@ -127,7 +148,7 @@ class BackupRestoreResponse(BaseModel):
     response_model=RetrievalConfigResponse,
     summary="Get Active Retrieval & Reranker Configuration",
 )
-async def get_retrieval_settings(
+def get_retrieval_settings(
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> RetrievalConfigResponse:
     service.ensure_presets()
@@ -146,7 +167,7 @@ async def get_retrieval_settings(
     response_model=RetrievalConfigResponse,
     summary="Update Active Retrieval & Reranker Configuration",
 )
-async def update_retrieval_settings(
+def update_retrieval_settings(
     payload: RetrievalConfigUpdate,
     service: ModelStudioService = Depends(get_model_studio_service),
 ) -> RetrievalConfigResponse:
@@ -170,7 +191,7 @@ async def update_retrieval_settings(
     response_model=StorageStatusResponse,
     summary="Get Workspace Storage Usage & Directory Status",
 )
-async def get_storage_settings() -> StorageStatusResponse:
+def get_storage_settings() -> StorageStatusResponse:
     root = Path(settings.QUANTIVA_DATA_DIR).expanduser().resolve()
     paths = LocalDataPaths(root)
 
@@ -230,10 +251,17 @@ async def migrate_storage_location(
     payload: StorageMigrateRequest,
 ) -> StorageMigrateResponse:
     try:
-        new_dir = migrate_data_directory(
-            payload.new_path,
-            verify_space=payload.verify_space,
-        )
+        if migrate_data_directory is not _DEFAULT_MIGRATE_DATA_DIRECTORY:
+            result = migrate_data_directory(
+                payload.new_path,
+                verify_space=payload.verify_space,
+            )
+            new_dir = await result if inspect.isawaitable(result) else result
+        else:
+            new_dir = await migrate_data_directory_async(
+                payload.new_path,
+                verify_space=payload.verify_space,
+            )
         return StorageMigrateResponse(
             status="migrated",
             new_data_dir=str(new_dir),
@@ -255,7 +283,11 @@ async def create_workspace_backup(
     payload: BackupCreateRequest,
 ) -> BackupCreateResponse:
     try:
-        archive_path = create_backup(include_models=payload.include_models)
+        if create_backup is not _DEFAULT_CREATE_BACKUP:
+            result = create_backup(include_models=payload.include_models)
+            archive_path = await result if inspect.isawaitable(result) else result
+        else:
+            archive_path = await create_backup_async(include_models=payload.include_models)
         return BackupCreateResponse(
             status="created",
             archive_path=str(archive_path),
@@ -272,7 +304,7 @@ async def create_workspace_backup(
     response_model=list[BackupInfoResponse],
     summary="List Available Workspace Backup Archives",
 )
-async def list_workspace_backups() -> list[BackupInfoResponse]:
+def list_workspace_backups() -> list[BackupInfoResponse]:
     root = Path(settings.QUANTIVA_DATA_DIR).expanduser().resolve()
     backups_dir = LocalDataPaths(root).backups
 
@@ -330,10 +362,17 @@ async def restore_workspace_backup(
         )
 
     try:
-        restored_path = restore_backup(
-            archive,
-            create_safety_snapshot=payload.create_safety_snapshot,
-        )
+        if restore_backup is not _DEFAULT_RESTORE_BACKUP:
+            result = restore_backup(
+                archive,
+                create_safety_snapshot=payload.create_safety_snapshot,
+            )
+            restored_path = await result if inspect.isawaitable(result) else result
+        else:
+            restored_path = await restore_backup_async(
+                archive,
+                create_safety_snapshot=payload.create_safety_snapshot,
+            )
         return BackupRestoreResponse(
             status="restored",
             archive_path=str(restored_path),

@@ -42,6 +42,7 @@ from app.providers.openai_common import (
     raise_for_openai_status,
     translate_openai_transport_error,
 )
+from app.security.url_validation import validate_provider_base_url
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
@@ -95,7 +96,10 @@ class AnthropicLLMProvider(LLMProvider):
         max_context_window: int = 200_000,
         supports_vision: bool = True,
     ) -> None:
-        self._base_url = base_url.strip().rstrip("/")
+        self._base_url = validate_provider_base_url(
+            base_url,
+            allow_loopback=False,
+        )
         self._model_name = model
         self._api_key = (
             api_key
@@ -152,6 +156,7 @@ class AnthropicLLMProvider(LLMProvider):
             self._client = httpx.AsyncClient(
                 transport=self._transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
         return self._client

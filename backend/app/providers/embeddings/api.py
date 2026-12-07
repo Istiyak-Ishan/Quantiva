@@ -52,10 +52,22 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         dimensions: int | None = None,
         provider_label: str = "openai_compatible",
         is_local: bool = False,
+        allow_loopback: bool | None = None,
         requires_api_key: bool = False,
         send_dimensions: bool = False,
     ) -> None:
-        self._base_url = normalize_openai_base_url(base_url)
+        resolved_allow_loopback = (
+            allow_loopback
+            if allow_loopback is not None
+            else (
+                is_local
+                or provider_label in {"openai_compatible", "lm_studio", "llama_cpp", "local", "vllm"}
+            )
+        )
+        self._base_url = normalize_openai_base_url(
+            base_url,
+            allow_loopback=resolved_allow_loopback,
+        )
         self._model_name = model
         if api_key is not None:
             self._api_key = api_key
@@ -106,6 +118,7 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
             self._client = httpx.AsyncClient(
                 transport=self._transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
         return self._client

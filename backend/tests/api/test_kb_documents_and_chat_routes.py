@@ -11,6 +11,7 @@ from dataclasses import asdict
 import io
 import json
 from pathlib import Path
+import stat
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
@@ -157,8 +158,9 @@ class FakeReranker(RerankerProvider):
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest_asyncio.fixture
-async def desktop_client(tmp_path: Path):
+async def desktop_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """AsyncClient wired with clean local DB, singleton stores, and preset configurations."""
+    monkeypatch.setenv("QUANTIVA_IPC_TOKEN", AUTH_HEADER["X-Quantiva-Token"])
     init_local_db(local_db_engine)
     reset_application_context()
     reset_knowledge_base_service()
@@ -426,6 +428,44 @@ async def test_document_routes_and_job_lifecycle(desktop_client: AsyncClient):
     get_gone = await desktop_client.get(f"/api/v1/documents/{doc1_id}", headers=AUTH_HEADER)
     assert get_gone.status_code == 404
 
+    # 9. Reindex existing doc2 (set to READY first, add a chunk, then reindex via desktop route)
+    with LocalSessionLocal() as session:
+        d2 = session.get(Document, doc2_id)
+        assert d2 is not None
+        d2.status = "READY"
+        d2.chunk_count = 1
+        session.add(
+            DocumentChunk(
+                id="chunk-before-reindex",
+                document_id=doc2_id,
+                knowledge_base_id=kb_id,
+                chunk_index=0,
+                is_table=False,
+                content="Old chunk before reindex",
+                content_hash="oldhash",
+                char_count=24,
+            )
+        )
+        session.commit()
+
+    reindex_resp = await desktop_client.post(
+        f"/api/v1/documents/{doc2_id}/reindex",
+        headers=AUTH_HEADER,
+    )
+    assert reindex_resp.status_code == 200, reindex_resp.text
+    reindex_data = reindex_resp.json()
+    assert reindex_data["id"] == doc2_id
+    assert reindex_data["knowledge_base_id"] == kb_id
+    assert reindex_data["status"] == "QUEUED"
+    assert reindex_data["job_id"] == "reindex-job-42"
+
+    # Reindexing again while QUEUED must return 409 Conflict
+    conflict_resp = await desktop_client.post(
+        f"/api/v1/documents/{doc2_id}/reindex",
+        headers=AUTH_HEADER,
+    )
+    assert conflict_resp.status_code == 409
+
 
 # ── Complete End-to-End Workflow: KB -> Doc -> Ingestion -> Chat -> Citations ─
 
@@ -573,3 +613,367 @@ async def test_complete_e2e_flow_kb_doc_chat_and_citations(desktop_client: Async
     del_conv = await desktop_client.delete(f"/api/v1/conversations/{conv_id}", headers=AUTH_HEADER)
     assert del_conv.status_code == 200
     assert del_conv.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_repeated_chat_and_eval_reuse_sparse_singleton_without_schema_pruning(
+    desktop_client: AsyncClient,
+):
+    """Repeated chat/eval calls reuse the shared SQLiteSparseIndex and never re-run FTS5 DDL/pruning."""
+    from app.retrieval.pipeline import RetrievalPipeline
+    from app.storage.sparse_store import SQLiteSparseIndex
+
+    # Prime the shared singleton before counting instantiations
+    shared_sparse = get_application_context().get_sparse_index()
+
+    kb_resp = await desktop_client.post(
+        "/api/v1/knowledge-bases",
+        json={
+            "name": f"Sparse Reuse KB {uuid.uuid4().hex[:6]}",
+            "embedding_config_id": "default-test-emb-384",
+        },
+        headers=AUTH_HEADER,
+    )
+    assert kb_resp.status_code == 201
+    kb_id = kb_resp.json()["id"]
+
+    upload_resp = await desktop_client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents/upload",
+        files={"files": ("sparse_reuse.txt", b"Annual revenue reached $50M.", "text/plain")},
+        headers=AUTH_HEADER,
+    )
+    assert upload_resp.status_code == 201
+    doc_id = upload_resp.json()["uploaded"][0]["id"]
+
+    chunk_id = f"chunk-sparse-{uuid.uuid4().hex[:8]}"
+    chunk_payload: DocumentChunkPayload = {
+        "chunk_id": chunk_id,
+        "document_id": doc_id,
+        "knowledge_base_id": kb_id,
+        "page_number": 1,
+        "chunk_index": 0,
+        "content": "Annual revenue reached $50M in fiscal year 2025.",
+        "source_file": "sparse_reuse.txt",
+        "section_title": "Summary",
+        "sheet_name": None,
+        "is_table": False,
+        "content_hash": f"hash-{chunk_id}",
+        "char_count": 48,
+    }
+    with LocalSessionLocal() as session:
+        session.add(
+            DocumentChunk(
+                id=chunk_id,
+                document_id=doc_id,
+                knowledge_base_id=kb_id,
+                chunk_index=0,
+                page_number=1,
+                section_title="Summary",
+                content=chunk_payload["content"],
+                content_hash=chunk_payload["content_hash"],
+                char_count=chunk_payload["char_count"],
+            )
+        )
+        session.commit()
+
+    v_store = LocalVectorStore()
+    dummy_vec = [0.0] * 384
+    dummy_vec[0] = 1.0
+    await v_store.upsert_chunks(f"kb_{kb_id}", [chunk_payload], [dummy_vec])
+
+    conv_resp = await desktop_client.post(
+        "/api/v1/conversations",
+        json={"knowledge_base_id": kb_id, "title": "Sparse Singleton Check"},
+        headers=AUTH_HEADER,
+    )
+    assert conv_resp.status_code == 201
+    conv_id = conv_resp.json()["id"]
+
+    test_llm = FakeLLM()
+    test_emb = FakeEmbedding()
+    test_reranker = FakeReranker()
+
+    with (
+        patch("app.storage.sparse_store.initialize_fts5_schema", side_effect=AssertionError("Must not rerun FTS5 DDL/pruning")),
+        patch.object(SQLiteSparseIndex, "__init__", side_effect=AssertionError("Must not instantiate SQLiteSparseIndex per request")),
+        patch.object(RAGOrchestrator, "get_llm_provider", return_value=test_llm),
+        patch.object(RAGOrchestrator, "get_embedding_provider", return_value=test_emb),
+        patch.object(RAGOrchestrator, "get_reranker_provider", return_value=test_reranker),
+        patch.object(get_application_context().provider_registry, "get_llm_provider", return_value=test_llm),
+        patch.object(get_application_context().provider_registry, "get_knowledge_base_embedding_provider", return_value=test_emb),
+        patch.object(get_application_context().provider_registry, "get_reranker_provider", return_value=test_reranker),
+    ):
+        assert get_application_context().get_sparse_index() is shared_sparse
+
+        for _ in range(2):
+            ask_resp = await desktop_client.post(
+                f"/api/v1/conversations/{conv_id}/ask",
+                json={"query": "What was annual revenue?", "stream": False},
+                headers=AUTH_HEADER,
+            )
+            assert ask_resp.status_code == 200, ask_resp.text
+
+            eval_resp = await desktop_client.post(
+                "/api/v1/evaluation/run",
+                json={
+                    "knowledge_base_id": kb_id,
+                    "name": "Singleton Reuse Eval",
+                    "strategies": ["sparse"],
+                    "evaluate_generation": False,
+                },
+                headers=AUTH_HEADER,
+            )
+            assert eval_resp.status_code == 201, eval_resp.text
+
+
+@pytest.mark.asyncio
+async def test_kb_import_route_rejects_traversal_symlink_manifest_escape_and_oversized_upload(
+    desktop_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SEC-05: POST /api/v1/knowledge-bases/import streams uploads and blocks zip-slip/symlink/bomb attacks."""
+    import app.core.kb_archive as kb_archive_mod
+
+    # 1. Zip-slip entry inside archive
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"knowledge_base": {"name": "Evil"}, "documents": []}))
+        zf.writestr("../../escape.txt", b"evil")
+    resp = await desktop_client.post(
+        "/api/v1/knowledge-bases/import",
+        files={"file": ("evil.zip", buf.getvalue(), "application/zip")},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 400
+
+    # 2. POSIX symlink bit inside archive
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"knowledge_base": {"name": "Sym"}, "documents": []}))
+        sym = zipfile.ZipInfo("files/link.txt")
+        sym.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(sym, b"/etc/passwd")
+    resp = await desktop_client.post(
+        "/api/v1/knowledge-bases/import",
+        files={"file": ("sym.zip", buf.getvalue(), "application/zip")},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 400
+
+    # 3. Malicious manifest.json filename traversal attempt
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({
+                "knowledge_base": {"name": "Manifest Escape"},
+                "documents": [{"id": "doc1", "filename": "../../escape.txt"}],
+            }),
+        )
+    resp = await desktop_client.post(
+        "/api/v1/knowledge-bases/import",
+        files={"file": ("manifest_escape.zip", buf.getvalue(), "application/zip")},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 400
+
+    # 4. Entry size cap exceeded (patched to 2 KiB for fast test)
+    monkeypatch.setattr(kb_archive_mod, "MAX_ARCHIVE_ENTRY_BYTES", 2048)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({
+                "knowledge_base": {"name": "Too Big Entry"},
+                "documents": [{"id": "d1", "filename": "big.txt"}],
+            }),
+        )
+        zf.writestr("files/d1_big.txt", b"X" * 8192)
+    resp = await desktop_client.post(
+        "/api/v1/knowledge-bases/import",
+        files={"file": ("big_entry.zip", buf.getvalue(), "application/zip")},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 400
+
+    # 5. Streaming upload size cap exceeded -> HTTP 413
+    monkeypatch.setattr(kb_archive_mod, "MAX_ARCHIVE_UPLOAD_BYTES", 256)
+    resp = await desktop_client.post(
+        "/api/v1/knowledge-bases/import",
+        files={"file": ("too_large.zip", b"P" * 1024, "application/zip")},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_chat_route_model_precedence_bounded_history_and_multisource_accumulation(
+    desktop_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """BUG-06: /ask honors model precedence, bounds history, wires RetrievalConfiguration, and accumulates sources."""
+    import app.api.routes.chat as chat_mod
+    import app.storage.database as db_mod
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "CHAT_HISTORY_MAX_MESSAGES", 2)
+    monkeypatch.setattr(settings, "CHAT_HISTORY_MAX_CHARS", 500)
+
+    # Create KB and index metadata
+    kb_resp = await desktop_client.post(
+        "/api/v1/knowledge-bases",
+        json={
+            "name": f"Precedence KB {uuid.uuid4().hex[:6]}",
+            "embedding_config_id": "default-test-emb-384",
+        },
+        headers=AUTH_HEADER,
+    )
+    assert kb_resp.status_code == 201
+    kb_id = kb_resp.json()["id"]
+
+    with db_mod.SessionLocal() as session:
+        conv_model = ModelConfiguration(
+            id=f"mdl-conv-{uuid.uuid4().hex[:6]}",
+            name=f"Conv Model {uuid.uuid4().hex[:6]}",
+            provider_type="ollama",
+            model_name="conv-llama",
+            base_url="http://127.0.0.1:11434",
+            is_default=False,
+        )
+        req_model = ModelConfiguration(
+            id=f"mdl-req-{uuid.uuid4().hex[:6]}",
+            name=f"Req Model {uuid.uuid4().hex[:6]}",
+            provider_type="ollama",
+            model_name="req-llama",
+            base_url="http://127.0.0.1:11434",
+            is_default=False,
+        )
+        ret_cfg = RetrievalConfiguration(
+            id=f"ret-cfg-{uuid.uuid4().hex[:6]}",
+            name=f"Custom Retrieval {uuid.uuid4().hex[:6]}",
+            search_mode="hybrid",
+            dense_top_k=11,
+            sparse_top_k=13,
+            rrf_k=45,
+            dense_weight=0.8,
+            sparse_weight=0.6,
+            enable_reranking=False,
+            final_top_k=3,
+            max_agent_iterations=4,
+            is_default=False,
+        )
+        session.add_all([conv_model, req_model, ret_cfg])
+        kb = session.get(KnowledgeBase, kb_id)
+        assert kb is not None
+        kb.retrieval_config_id = ret_cfg.id
+        if kb.index_metadata is None:
+            session.add(
+                IndexMetadata(
+                    knowledge_base_id=kb_id,
+                    embedding_provider="sentence_transformers",
+                    embedding_model_name="intfloat/multilingual-e5-small",
+                    embedding_dimensions=384,
+                    vector_collection_name=f"kb_{kb_id}",
+                )
+            )
+        session.commit()
+        conv_model_id = conv_model.id
+        req_model_id = req_model.id
+
+    conv_resp = await desktop_client.post(
+        "/api/v1/conversations",
+        json={
+            "knowledge_base_id": kb_id,
+            "title": "Precedence Chat",
+            "model_config_id": conv_model_id,
+        },
+        headers=AUTH_HEADER,
+    )
+    assert conv_resp.status_code == 201
+    conv_id = conv_resp.json()["id"]
+
+    # Seed 4 historical messages so max=2 windowing is exercised
+    with db_mod.SessionLocal() as session:
+        for idx, role in enumerate(["user", "assistant", "user", "assistant"], start=1):
+            session.add(
+                Message(
+                    conversation_id=conv_id,
+                    role=role,
+                    content=f"historical turn {idx}",
+                )
+            )
+        session.commit()
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class FakeModelLLM:
+        def __init__(self, model: str) -> None:
+            self._model = model
+
+        def provider_name(self) -> str:
+            return "ollama"
+
+        def model_name(self) -> str:
+            return self._model
+
+    def _fake_create_llm(cfg):
+        return FakeModelLLM(cfg.model)
+
+    async def _fake_stream_query(
+        self,
+        *,
+        query: str,
+        knowledge_base_id: str | None = None,
+        collection_name: str | None = None,
+        filters=None,
+        history=None,
+        mode=None,
+    ):
+        captured_calls.append(
+            {
+                "model": self.get_llm_provider().model_name(),
+                "history": [m.content for m in (history or [])],
+                "retrieval_config": self.retrieval_config,
+                "has_table_extractor": callable(self.table_extractor),
+            }
+        )
+        yield {"event": "sources", "data": [{"chunk_id": "c1", "content": "alpha", "score": 0.9, "metadata": {}}]}
+        yield {"event": "sources", "data": [{"chunk_id": "c1", "content": "alpha", "score": 0.9, "metadata": {}}, {"chunk_id": "c2", "content": "beta", "score": 0.8, "metadata": {}}]}
+        yield {"event": "token_delta", "data": {"text": "Answer [1][2]."}}
+        yield {"event": "citations", "data": []}
+        yield {"event": "done", "data": {"usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}, "latency_ms": 12.5}}
+
+    monkeypatch.setattr(get_application_context().provider_registry, "create_llm_provider", _fake_create_llm)
+    monkeypatch.setattr(chat_mod.RAGOrchestrator, "stream_query", _fake_stream_query)
+
+    # 1) No payload model_config_id -> uses conversation.model_config_id ("conv-llama")
+    resp1 = await desktop_client.post(
+        f"/api/v1/conversations/{conv_id}/ask",
+        json={"query": "First question", "stream": True, "mode": "agentic"},
+        headers=AUTH_HEADER,
+    )
+    assert resp1.status_code == 200
+    assert captured_calls[0]["model"] == "conv-llama"
+    assert captured_calls[0]["history"] == ["historical turn 3", "historical turn 4"]
+    assert captured_calls[0]["retrieval_config"]["final_top_k"] == 3
+    assert captured_calls[0]["retrieval_config"]["enable_reranking"] is False
+    assert captured_calls[0]["has_table_extractor"] is True
+
+    # Verify accumulated sources were NOT overwritten across two sources events
+    msgs1 = (await desktop_client.get(f"/api/v1/conversations/{conv_id}/messages", headers=AUTH_HEADER)).json()
+    last_asst = [m for m in msgs1 if m["role"] == "assistant"][-1]
+    assert [c["chunk_id"] for c in last_asst["retrieved_chunks"]] == ["c1", "c2"]
+
+    # 2) Explicit payload.model_config_id -> overrides conversation.model_config_id ("req-llama")
+    resp2 = await desktop_client.post(
+        f"/api/v1/conversations/{conv_id}/ask",
+        json={
+            "query": "Second question",
+            "stream": True,
+            "mode": "agentic",
+            "model_config_id": req_model_id,
+        },
+        headers=AUTH_HEADER,
+    )
+    assert resp2.status_code == 200
+    assert captured_calls[1]["model"] == "req-llama"

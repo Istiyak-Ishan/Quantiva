@@ -14,6 +14,7 @@ Both classes conform to
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,7 @@ from app.providers.local_models import (
 )
 
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+logger = logging.getLogger(__name__)
 
 _UNAVAILABLE_HINT = (
     "Local reranking requires the 'sentence-transformers' package. "
@@ -145,8 +147,20 @@ class LocalCrossEncoderReranker(RerankerProvider):
             from sentence_transformers import (  # heavy, lazy by design
                 CrossEncoder,
             )
+        except ModuleNotFoundError as exc:
+            if getattr(exc, "name", None) == "sentence_transformers":
+                raise self._error(_UNAVAILABLE_HINT, retriable=False) from exc
+            logger.exception("Failed importing dependency required by sentence_transformers CrossEncoder")
+            raise self._error(
+                f"Failed to import local reranker dependency ({type(exc).__name__}: {exc}).",
+                retriable=False,
+            ) from exc
         except Exception as exc:
-            raise self._error(_UNAVAILABLE_HINT, retriable=False) from exc
+            logger.exception("Failed initializing sentence_transformers CrossEncoder runtime")
+            raise self._error(
+                f"Failed to initialize local reranker runtime ({type(exc).__name__}: {exc}).",
+                retriable=False,
+            ) from exc
 
         self._device = detect_device(self._device_preference)
         kwargs: dict[str, Any] = {

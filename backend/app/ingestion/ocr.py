@@ -26,28 +26,95 @@ __all__ = ["OCRService", "render_pdf_page_to_image"]
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MIN_TEXT_CHARS = 30
-_DEFAULT_DPI = 200
+_DEFAULT_DPI = 250
 
 
 def _bundled_tesseract_candidates() -> list[Path]:
     """Return candidate bundled executable paths, highest priority first."""
     package_dir = Path(__file__).resolve().parent
     backend_dir = package_dir.parents[1]
-    candidates = [
-        package_dir / "vendor" / "tesseract" / "tesseract.exe",
-        package_dir / "vendor" / "tesseract" / "tesseract",
-        backend_dir / "vendor" / "tesseract" / "tesseract.exe",
-        backend_dir / "vendor" / "tesseract" / "tesseract",
-        backend_dir / "bin" / "tesseract" / "tesseract.exe",
-        backend_dir / "bin" / "tesseract.exe",
-        Path(sys.executable).resolve().parent / "tesseract.exe",
-        Path(sys.executable).resolve().parent / "tesseract" / "tesseract.exe",
-    ]
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates: list[Path] = []
+
+    # In PyInstaller frozen builds, datas/binaries live under sys._MEIPASS (_internal/).
+    if getattr(sys, "frozen", False):
+        meipass_raw = getattr(sys, "_MEIPASS", None)
+        if meipass_raw:
+            meipass_dir = Path(meipass_raw)
+            candidates.extend(
+                [
+                    meipass_dir / "tesseract" / "tesseract.exe",
+                    meipass_dir / "tesseract" / "tesseract",
+                ]
+            )
+        candidates.extend(
+            [
+                exe_dir / "_internal" / "tesseract" / "tesseract.exe",
+                exe_dir / "_internal" / "tesseract" / "tesseract",
+                exe_dir / "tesseract" / "tesseract.exe",
+                exe_dir / "tesseract.exe",
+            ]
+        )
+
+    candidates.extend(
+        [
+            package_dir / "vendor" / "tesseract" / "tesseract.exe",
+            package_dir / "vendor" / "tesseract" / "tesseract",
+            backend_dir / "vendor" / "tesseract" / "tesseract.exe",
+            backend_dir / "vendor" / "tesseract" / "tesseract",
+            backend_dir / "bin" / "tesseract" / "tesseract.exe",
+            backend_dir / "bin" / "tesseract.exe",
+            exe_dir / "tesseract.exe",
+            exe_dir / "tesseract" / "tesseract.exe",
+        ]
+    )
+
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(
+                Path(local_app_data) / "Programs" / "Tesseract-OCR" / "tesseract.exe"
+            )
+        candidates.extend(
+            [
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                / "Tesseract-OCR"
+                / "tesseract.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                / "Tesseract-OCR"
+                / "tesseract.exe",
+            ]
+        )
+
     for variable in ("QUANTIVA_TESSERACT_CMD", "TESSERACT_CMD"):
         configured = os.environ.get(variable)
         if configured:
             candidates.insert(0, Path(configured).expanduser())
     return candidates
+
+
+def _resolve_tessdata_dir(executable: Path | str | None) -> Path | None:
+    """Locate the tessdata directory matching a bundled or configured Tesseract binary."""
+    search_dirs: list[Path] = []
+    if executable is not None:
+        exe_path = Path(executable)
+        search_dirs.extend(
+            [
+                exe_path.parent / "tessdata",
+                exe_path.parent.parent / "tessdata",
+            ]
+        )
+    if getattr(sys, "frozen", False):
+        meipass_raw = getattr(sys, "_MEIPASS", None)
+        if meipass_raw:
+            search_dirs.insert(0, Path(meipass_raw) / "tesseract" / "tessdata")
+        exe_dir = Path(sys.executable).resolve().parent
+        search_dirs.append(exe_dir / "_internal" / "tesseract" / "tessdata")
+
+    for directory in search_dirs:
+        if directory.is_dir():
+            return directory
+    return None
 
 
 def render_pdf_page_to_image(
@@ -175,6 +242,37 @@ class OCRService:
             return False
         return self._locate_tesseract() is not None
 
+    def get_status(self) -> dict[str, Any]:
+        """Return structured OCR availability metadata without raising."""
+        executable = self._locate_tesseract() if self.enabled else None
+        tessdata_dir = _resolve_tessdata_dir(executable) if executable else None
+        pytesseract_installed = True
+        try:
+            import pytesseract  # noqa: F401
+        except ImportError:
+            pytesseract_installed = False
+
+        ocr_available = bool(self.enabled and pytesseract_installed and executable is not None)
+        if not self.enabled:
+            message = "OCR is disabled in configuration; scanned pages will not run Tesseract OCR."
+        elif not pytesseract_installed:
+            message = "pytesseract Python package is not installed; OCR unavailable."
+        elif executable is None:
+            message = (
+                "Portable Tesseract OCR binary was not found (checked bundled _internal/tesseract, "
+                "vendor directories, and PATH). Scanned pages will remain un-OCR'd unless Tesseract is installed."
+            )
+        else:
+            message = "Tesseract OCR is available."
+
+        return {
+            "ocr_available": ocr_available,
+            "enabled": self.enabled,
+            "tesseract_path": str(executable) if executable else None,
+            "tessdata_dir": str(tessdata_dir) if tessdata_dir else None,
+            "message": message,
+        }
+
     def _configure_pytesseract(self) -> Any | None:
         try:
             import pytesseract
@@ -184,6 +282,26 @@ class OCRService:
         if executable is None:
             return None
         pytesseract.pytesseract.tesseract_cmd = str(executable)
+        tessdata_dir = _resolve_tessdata_dir(executable)
+        if tessdata_dir is not None and (
+            getattr(sys, "frozen", False) or not os.environ.get("TESSDATA_PREFIX")
+        ):
+            os.environ["TESSDATA_PREFIX"] = str(tessdata_dir)
+        if sys.platform == "win32":
+            inner = pytesseract.pytesseract
+            orig_subprocess_args = getattr(inner, "subprocess_args", None)
+            if orig_subprocess_args is not None and not getattr(
+                orig_subprocess_args, "_quantiva_no_window_wrapped", False
+            ):
+                def _hidden_subprocess_args(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    sub_kwargs = orig_subprocess_args(*args, **kwargs)
+                    sub_kwargs["creationflags"] = (
+                        sub_kwargs.get("creationflags", 0) | 0x08000000
+                    )  # CREATE_NO_WINDOW
+                    return sub_kwargs
+
+                _hidden_subprocess_args._quantiva_no_window_wrapped = True  # type: ignore[attr-defined]
+                inner.subprocess_args = _hidden_subprocess_args
         return pytesseract
 
     # ── OCR application ───────────────────────────────────────────────────
@@ -193,10 +311,19 @@ class OCRService:
         pytesseract = self._configure_pytesseract()
         if pytesseract is None:
             raise RuntimeError("Tesseract OCR is unavailable")
+        processed = image
+        if hasattr(image, "convert"):
+            try:
+                from PIL import ImageEnhance, ImageOps  # noqa: PLC0415
+
+                gray = image.convert("L")
+                processed = ImageEnhance.Contrast(ImageOps.autocontrast(gray)).enhance(1.8)
+            except Exception:
+                processed = image
         text = pytesseract.image_to_string(
-            image,
+            processed,
             lang=self.languages,
-            config="--psm 3",
+            config="--psm 6",
         )
         return (text or "").strip()
 
@@ -212,8 +339,10 @@ class OCRService:
         """
         candidates = sorted({page for page in result.ocr_candidates if page >= 1})
         ocr_metadata: dict[str, Any] = {
+            "ocr_available": self.available,
             "enabled": self.enabled,
             "tesseract_path": None,
+            "tessdata_dir": None,
             "pages_candidates": candidates,
             "pages_attempted": [],
             "pages_ocr": [],
@@ -231,11 +360,15 @@ class OCRService:
                 f"{candidates} may have little or no searchable text."
             )
             result.warnings.append(message)
+            ocr_metadata["ocr_available"] = False
             ocr_metadata["status"] = "disabled"
+            ocr_metadata["message"] = message
             return result
 
         executable = self._locate_tesseract()
         ocr_metadata["tesseract_path"] = str(executable) if executable else None
+        tessdata_dir = _resolve_tessdata_dir(executable) if executable else None
+        ocr_metadata["tessdata_dir"] = str(tessdata_dir) if tessdata_dir else None
         pytesseract = self._configure_pytesseract()
         if executable is None or pytesseract is None:
             reason = (
@@ -245,12 +378,14 @@ class OCRService:
             )
             message = (
                 f"OCR unavailable ({reason}); scanned page(s) {candidates} "
-                "were left without text. Install/bundle Tesseract or set "
-                "TESSERACT_CMD to enable OCR."
+                "were left without text. Install/bundle Tesseract under "
+                "_internal/tesseract or set QUANTIVA_TESSERACT_CMD / TESSERACT_CMD to enable OCR."
             )
             result.warnings.append(message)
+            ocr_metadata["ocr_available"] = False
             ocr_metadata["status"] = "unavailable"
             ocr_metadata["reason"] = reason
+            ocr_metadata["message"] = message
             logger.warning(message)
             return result
 

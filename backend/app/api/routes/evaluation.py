@@ -11,6 +11,7 @@ Exposes:
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import logging
 from typing import Any
@@ -20,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 
 from app.api.routes.dependencies import verify_desktop_token
-from app.core.application_context import get_application_context
+from app.core.application_context import get_application_context, get_sparse_index
 from app.core.orchestrator import RAGOrchestrator
 from app.evaluation.answer_quality import (
     TelemetryTracker,
@@ -34,10 +35,12 @@ from app.evaluation.retrieval import (
 )
 from app.providers.registry import IndexMetadata as ProviderIndexMetadata
 from app.retrieval.pipeline import RetrievalPipeline
-from app.storage.database import SessionLocal, engine as local_database_engine
+from app.security.credentials import get_credential_manager
+from app.storage.database import SessionLocal, write_session_scope
 from app.storage.models import (
     Document,
     DocumentChunk,
+    EmbeddingConfiguration,
     EvaluationRun,
     IndexMetadata,
     KnowledgeBase,
@@ -155,7 +158,10 @@ def _generate_default_benchmark_queries(
 # ── Evaluation Endpoints ──────────────────────────────────────────────────────
 
 @router.post("/run", status_code=status.HTTP_201_CREATED)
-async def run_evaluation(payload: EvaluationRunRequest) -> dict[str, Any]:
+async def run_evaluation(
+    payload: EvaluationRunRequest,
+    sparse_store: SQLiteSparseIndex = Depends(get_sparse_index),
+) -> dict[str, Any]:
     """
     Execute a quantitative evaluation benchmark comparing retrieval strategies
     (Dense Only, Sparse Only, Hybrid RRF, Hybrid RRF + Cross-Encoder) and
@@ -163,45 +169,60 @@ async def run_evaluation(payload: EvaluationRunRequest) -> dict[str, Any]:
     """
     kb_id = payload.knowledge_base_id
 
-    with SessionLocal() as session:
-        kb = session.get(KnowledgeBase, kb_id)
-        if kb is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Knowledge base not found: {kb_id}",
+    def _load_eval_context() -> tuple[str, ProviderIndexMetadata, list[BenchmarkQuery]]:
+        with SessionLocal() as session:
+            kb = session.get(KnowledgeBase, kb_id)
+            if kb is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Knowledge base not found: {kb_id}",
+                )
+
+            index_meta = session.scalar(
+                select(IndexMetadata).where(IndexMetadata.knowledge_base_id == kb_id)
+            )
+            if index_meta is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Index metadata missing for knowledge base: {kb_id}",
+                )
+
+            emb_base_url = None
+            emb_api_key = None
+            if kb.embedding_config_id:
+                emb_config = session.get(EmbeddingConfiguration, kb.embedding_config_id)
+                if emb_config is not None:
+                    emb_base_url = emb_config.base_url
+                    if emb_config.has_api_key and emb_config.credential_key_id:
+                        emb_api_key = get_credential_manager().get_api_key(
+                            emb_config.credential_key_id
+                        )
+
+            collection_name_local = index_meta.vector_collection_name
+            prov_meta = ProviderIndexMetadata(
+                knowledge_base_id=kb.id,
+                embedding_provider=index_meta.embedding_provider,
+                embedding_model_name=index_meta.embedding_model_name,
+                embedding_dimensions=index_meta.embedding_dimensions,
+                collection_name=collection_name_local,
+                base_url=emb_base_url,
+                api_key=emb_api_key,
             )
 
-        index_meta = session.scalar(
-            select(IndexMetadata).where(IndexMetadata.knowledge_base_id == kb_id)
-        )
-        if index_meta is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Index metadata missing for knowledge base: {kb_id}",
-            )
+            if payload.benchmark_dataset and len(payload.benchmark_dataset) > 0:
+                queries_local = [
+                    BenchmarkQuery.from_dict(q.model_dump())
+                    for q in payload.benchmark_dataset
+                ]
+            else:
+                queries_local = _generate_default_benchmark_queries(session, kb_id)
+            return collection_name_local, prov_meta, queries_local
 
-        collection_name = index_meta.vector_collection_name
-        prov_index_meta = ProviderIndexMetadata(
-            knowledge_base_id=kb.id,
-            embedding_provider=index_meta.embedding_provider,
-            embedding_model_name=index_meta.embedding_model_name,
-            embedding_dimensions=index_meta.embedding_dimensions,
-            collection_name=collection_name,
-        )
-
-        # Parse or generate benchmark queries
-        if payload.benchmark_dataset and len(payload.benchmark_dataset) > 0:
-            benchmark_queries = [
-                BenchmarkQuery.from_dict(q.model_dump())
-                for q in payload.benchmark_dataset
-            ]
-        else:
-            benchmark_queries = _generate_default_benchmark_queries(session, kb_id)
+    collection_name, prov_index_meta, benchmark_queries = await asyncio.to_thread(_load_eval_context)
 
     app_ctx = get_application_context()
     registry = app_ctx.provider_registry
     vector_store = LocalVectorStore()
-    sparse_store = SQLiteSparseIndex(local_database_engine)
 
     # Resolve providers
     try:
@@ -296,23 +317,26 @@ async def run_evaluation(payload: EvaluationRunRequest) -> dict[str, Any]:
             retrieval_comparison["scorecard"][0].get("latency_ms", 0.0)
         )
 
-    # Persist EvaluationRun to database
-    with SessionLocal() as session:
-        eval_run = EvaluationRun(
-            knowledge_base_id=kb_id,
-            name=payload.name.strip() or "Benchmark Run",
-            status="COMPLETED",
-            strategies_evaluated_json=valid_strategies,
-            strategy_results_json=retrieval_comparison,
-            generation_metrics_json=generation_metrics,
-            telemetry_json=tracker.telemetry.to_dict(),
-            benchmark_dataset_json=[bq.to_dict() for bq in benchmark_queries],
-            completed_at=datetime.now(timezone.utc),
-        )
-        session.add(eval_run)
-        session.commit()
-        session.refresh(eval_run)
-        return _serialize_run(eval_run)
+    # Persist EvaluationRun off the event loop using BEGIN IMMEDIATE
+    def _persist_eval_run() -> dict[str, Any]:
+        with write_session_scope(SessionLocal) as session:
+            eval_run = EvaluationRun(
+                knowledge_base_id=kb_id,
+                name=payload.name.strip() or "Benchmark Run",
+                status="COMPLETED",
+                strategies_evaluated_json=valid_strategies,
+                strategy_results_json=retrieval_comparison,
+                generation_metrics_json=generation_metrics,
+                telemetry_json=tracker.telemetry.to_dict(),
+                benchmark_dataset_json=[bq.to_dict() for bq in benchmark_queries],
+                completed_at=datetime.now(timezone.utc),
+            )
+            session.add(eval_run)
+            session.flush()
+            session.refresh(eval_run)
+            return _serialize_run(eval_run)
+
+    return await asyncio.to_thread(_persist_eval_run)
 
 
 @router.get("/runs", response_model=list[dict[str, Any]])

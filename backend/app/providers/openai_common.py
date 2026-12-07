@@ -23,6 +23,7 @@ from app.providers.interfaces.exceptions import (
     ProviderRateLimitError,
 )
 from app.providers.interfaces.types import ConnectionTestResult, TokenUsage
+from app.security.url_validation import validate_provider_base_url
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
@@ -31,9 +32,14 @@ DEFAULT_LLAMA_CPP_BASE_URL = "http://127.0.0.1:8080/v1"
 _MAX_ERROR_BODY_CHARS = 700
 
 
-def normalize_openai_base_url(base_url: str | None) -> str:
-    """Return a canonical base URL without a trailing slash."""
-    return (base_url or DEFAULT_OPENAI_BASE_URL).strip().rstrip("/")
+def normalize_openai_base_url(
+    base_url: str | None,
+    *,
+    allow_loopback: bool = False,
+) -> str:
+    """Validate and return a canonical base URL without a trailing slash."""
+    candidate = base_url if base_url is not None and base_url.strip() else DEFAULT_OPENAI_BASE_URL
+    return validate_provider_base_url(candidate, allow_loopback=allow_loopback)
 
 
 def _trim(value: str) -> str:

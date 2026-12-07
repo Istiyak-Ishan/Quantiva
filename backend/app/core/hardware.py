@@ -249,16 +249,15 @@ def _get_cpu_model() -> str:
     """Return a human-readable CPU model string."""
     if sys.platform == "win32":
         try:
-            result = subprocess.run(
-                ["wmic", "cpu", "get", "name", "/value"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            for line in result.stdout.splitlines():
-                if line.startswith("Name=") and len(line) > 5:
-                    return line.split("=", 1)[1].strip()
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
         except Exception:
             pass
     return platform.processor() or platform.machine() or "Unknown CPU"

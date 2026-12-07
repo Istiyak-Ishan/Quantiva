@@ -222,6 +222,34 @@ async def test_max_iterations_stops_tool_loop():
         await agent.run("loop")
 
 
+async def test_max_iterations_synthesizes_when_enabled():
+    responses = [
+        LLMResponse(
+            content=(
+                'Thought: repeat\nAction: {"tool":"search_knowledge_base",'
+                '"arguments":{"query":"same"}}'
+            )
+        ),
+        LLMResponse(
+            content=(
+                'Thought: repeat\nAction: {"tool":"search_knowledge_base",'
+                '"arguments":{"query":"same"}}'
+            )
+        ),
+        LLMResponse(content="Synthesized answer from gathered observations [1]."),
+    ]
+    agent = ReActAgent(
+        MockLLMProvider(responses, function_calling=False),
+        lookup_registry([]),
+        max_iterations=2,
+        synthesize_on_limit=True,
+    )
+
+    result = await agent.run("loop")
+    assert "Synthesized answer" in result.answer
+    assert result.tool_calls_made == 2
+
+
 async def test_sandbox_blocks_dangerous_import_and_external_open(tmp_path: Path):
     sandbox = LocalPythonSandbox(data_dir=tmp_path, timeout_seconds=1)
 
@@ -330,3 +358,115 @@ def test_citation_validator_flags_unsupported_real_index():
     assert result.phantom_citations == []
     assert result.unsupported_citations == [2]
     assert result.citations[0].valid is False
+
+
+def test_citation_validator_validates_repeated_citation_markers():
+    answer = (
+        'Revenue "increased to 42 million" in 2025 [1]. '
+        "Purple elephants colonized Jupiter yesterday [1]."
+    )
+
+    result = CitationValidator(minimum_overlap=0.3).validate_citations(
+        answer,
+        citation_chunks(),
+        strip_invalid=True,
+    )
+
+    assert result.valid is False
+    assert result.unsupported_citations == [1]
+    assert len(result.citations) == 1
+    assert result.citations[0].valid is False
+    assert "2025 [1]." in result.sanitized_answer
+    assert "yesterday [1]" not in result.sanitized_answer
+
+
+@pytest.mark.asyncio
+async def test_react_native_buffers_preamble_and_accumulates_token_usage():
+    from app.agents.reasoning import ReActAgent
+    from app.agents.tools import AgentTool, AgentToolRegistry
+    from app.providers.interfaces.llm import LLMProvider
+    from app.providers.interfaces.types import (
+        ConnectionTestResult,
+        LLMStreamChunk,
+        ProviderCapabilities,
+        TokenUsage,
+        ToolCallRequest,
+    )
+
+    class TwoStepStreamingLLM(LLMProvider):
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def provider_name(self) -> str:
+            return "fake-native"
+
+        def model_name(self) -> str:
+            return "fake-model"
+
+        def get_capabilities(self) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                supports_streaming=True,
+                supports_function_calling=True,
+                supports_structured_output=False,
+                supports_vision=False,
+                supports_system_prompt=True,
+                max_context_window=8192,
+                is_local=True,
+            )
+
+        async def test_connection(self) -> ConnectionTestResult:
+            return ConnectionTestResult(True, "ok")
+
+        async def generate(self, messages, config=None, tools=None) -> LLMResponse:
+            raise AssertionError("stream() should be used")
+
+        async def stream(self, messages, config=None, tools=None):
+            self.turn += 1
+            if self.turn == 1:
+                yield LLMStreamChunk(delta_text="PREAMBLE_DO_NOT_LEAK ")
+                yield LLMStreamChunk(
+                    delta_text="",
+                    tool_call_delta=ToolCallRequest(
+                        id="call-1",
+                        name="echo",
+                        arguments={"value": "42"},
+                    ),
+                    is_final=True,
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                )
+            else:
+                yield LLMStreamChunk(delta_text="Final ")
+                yield LLMStreamChunk(
+                    delta_text="answer: 42",
+                    is_final=True,
+                    usage=TokenUsage(prompt_tokens=20, completion_tokens=8, total_tokens=28),
+                )
+
+    registry = AgentToolRegistry(
+        [
+            AgentTool.create(
+                "echo",
+                "Echo a value",
+                {
+                    "type": "object",
+                    "properties": {"value": {"type": "string"}},
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+                lambda value: {"value": value},
+            )
+        ]
+    )
+    agent = ReActAgent(TwoStepStreamingLLM(), registry, max_iterations=4)
+    emitted: list[str] = []
+
+    async def on_token(text: str) -> None:
+        emitted.append(text)
+
+    res = await agent.run("Compute 42", on_token=on_token)
+    joined = "".join(emitted)
+    assert "PREAMBLE_DO_NOT_LEAK" not in joined
+    assert joined == "Final answer: 42"
+    assert res.answer == "Final answer: 42"
+    assert res.tool_calls_made == 1
+    assert res.usage == TokenUsage(prompt_tokens=30, completion_tokens=13, total_tokens=43)

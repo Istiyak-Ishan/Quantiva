@@ -78,26 +78,60 @@ class VectorStoreManager:
         data_dir: Path | str | None = None,
         *,
         vector_store_dir: Path | str | None = None,
+        qdrant_url: str | None = None,
+        qdrant_api_key: str | None = None,
     ) -> None:
-        explicit_path = data_dir is not None or vector_store_dir is not None
-        # Asking for the singleton without a path must return the active owner,
-        # not reinterpret the request as an attempt to switch directories.
-        if self._initialized and self._client is not None and not explicit_path:
+        explicit_target = (
+            data_dir is not None
+            or vector_store_dir is not None
+            or qdrant_url is not None
+        )
+        # Asking for the singleton without a path/url must return the active owner,
+        # not reinterpret the request as an attempt to switch storage targets.
+        if self._initialized and self._client is not None and not explicit_target:
             return
         requested = self._resolve_store_dir(data_dir, vector_store_dir)
+        requested_remote_url: str | None
+        if qdrant_url is not None:
+            requested_remote_url = qdrant_url.strip() or None
+        elif (
+            vector_store_dir is None
+            and str(getattr(settings, "QDRANT_MODE", "embedded")).strip().lower() == "remote"
+        ):
+            requested_remote_url = str(getattr(settings, "QDRANT_URL", "") or "").strip() or None
+        else:
+            requested_remote_url = None
+        requested_api_key = (
+            qdrant_api_key.strip() or None
+            if qdrant_api_key is not None
+            else (
+                str(getattr(settings, "QDRANT_API_KEY", "") or "").strip() or None
+                if requested_remote_url is not None
+                else None
+            )
+        )
         with self._instance_lock:
             if not self._initialized:
                 self._client: QdrantClient | None = None
                 self._store_dir = requested
+                self._remote_url: str | None = requested_remote_url
+                self._remote_api_key: str | None = requested_api_key
                 self._operation_lock = threading.RLock()
                 self._initialized = True
-            elif self._client is not None and requested != self._store_dir:
+            elif self._client is not None and (requested, requested_remote_url) != (
+                self._store_dir,
+                getattr(self, "_remote_url", None),
+            ):
+                active_target = getattr(self, "_remote_url", None) or self._store_dir
+                next_target = requested_remote_url or requested
                 raise RuntimeError(
-                    "The embedded Qdrant singleton is already active at "
-                    f"'{self._store_dir}'. Close it before selecting '{requested}'."
+                    "The Qdrant singleton is already active at "
+                    f"'{active_target}'. Close it before selecting '{next_target}'."
                 )
             elif self._client is None:
                 self._store_dir = requested
+                self._remote_url = requested_remote_url
+                self._remote_api_key = requested_api_key
 
     @staticmethod
     def _resolve_store_dir(
@@ -116,6 +150,10 @@ class VectorStoreManager:
         return self._store_dir
 
     @property
+    def is_remote(self) -> bool:
+        return getattr(self, "_remote_url", None) is not None
+
+    @property
     def is_started(self) -> bool:
         return self._client is not None
 
@@ -131,8 +169,16 @@ class VectorStoreManager:
     def start(self) -> QdrantClient:
         with self._instance_lock:
             if self._client is None:
-                self._store_dir.mkdir(parents=True, exist_ok=True)
-                self._client = QdrantClient(path=str(self._store_dir))
+                remote_url = getattr(self, "_remote_url", None)
+                if remote_url:
+                    self._client = QdrantClient(
+                        url=remote_url,
+                        api_key=getattr(self, "_remote_api_key", None),
+                        timeout=10,
+                    )
+                else:
+                    self._store_dir.mkdir(parents=True, exist_ok=True)
+                    self._client = QdrantClient(path=str(self._store_dir))
             return self._client
 
     def close(self) -> None:
@@ -326,10 +372,29 @@ class LocalVectorStore(VectorStoreRepository):
         is_shadow_collection = collection_name.startswith(
             f"{expected_collection}_reindex_"
         )
-        if collection_name != expected_collection and not is_shadow_collection:
+        metadata_collection = None
+        if index_metadata is not None:
+            metadata_collection = (
+                getattr(index_metadata, "vector_collection_name", None)
+                or getattr(index_metadata, "collection_name", None)
+            )
+            if isinstance(index_metadata, Mapping):
+                metadata_collection = (
+                    index_metadata.get("vector_collection_name")
+                    or index_metadata.get("collection_name")
+                    or metadata_collection
+                )
+        matches_metadata_collection = bool(
+            metadata_collection and str(metadata_collection) == collection_name
+        )
+        if (
+            collection_name != expected_collection
+            and not is_shadow_collection
+            and not matches_metadata_collection
+        ):
             raise ValueError(
                 f"Knowledge base '{knowledge_base_id}' must use collection "
-                f"'{expected_collection}' (or its temporary reindex shadow), "
+                f"'{expected_collection}' (or its IndexMetadata/shadow collection), "
                 f"not '{collection_name}'"
             )
 

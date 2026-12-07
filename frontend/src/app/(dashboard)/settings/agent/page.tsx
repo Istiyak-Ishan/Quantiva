@@ -38,6 +38,9 @@ export default function AgentSettingsPage() {
         const cfg = await getRetrievalSettings();
         setEnableAgentic(cfg.enable_agentic_mode ?? true);
         setMaxIterations(cfg.max_agent_iterations ?? 5);
+        setEnablePythonSandbox(cfg.enable_python_sandbox ?? true);
+        setEnableDataAnalyst(cfg.enable_data_analyst ?? true);
+        setCitationStrictness(cfg.citation_strictness ?? 'strict');
       } catch (err) {
         console.error('Failed to load agent settings:', err);
         setError('Could not load agent configuration from backend.');
@@ -53,10 +56,18 @@ export default function AgentSettingsPage() {
     setSaving(true);
     setError(null);
     try {
-      await updateRetrievalSettings({
+      const updated = await updateRetrievalSettings({
         enable_agentic_mode: enableAgentic,
         max_agent_iterations: maxIterations,
+        enable_python_sandbox: enablePythonSandbox,
+        enable_data_analyst: enableDataAnalyst,
+        citation_strictness: citationStrictness,
       });
+      setEnableAgentic(updated.enable_agentic_mode ?? enableAgentic);
+      setMaxIterations(updated.max_agent_iterations ?? maxIterations);
+      setEnablePythonSandbox(updated.enable_python_sandbox ?? enablePythonSandbox);
+      setEnableDataAnalyst(updated.enable_data_analyst ?? enableDataAnalyst);
+      setCitationStrictness(updated.citation_strictness ?? citationStrictness);
       setSaved(true);
       setTimeout(() => setSaved(false), 3000);
     } catch (err) {

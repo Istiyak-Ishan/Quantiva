@@ -92,7 +92,7 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
         setModelName(ollama?.models?.[0]?.name || 'qwen2.5:7b');
       } else if (newProvider === 'gemini') {
         setConfigName('Google Gemini');
-        setModelName('gemini-1.5-flash');
+        setModelName('gemini-3.5-flash-lite');
       } else if (newProvider === 'openai') {
         setConfigName('OpenAI GPT-4o');
         setModelName('gpt-4o-mini');
@@ -150,6 +150,8 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
         model_name: modelName.trim(),
         base_url: baseUrl.trim() || undefined,
         api_key: apiKey.trim() || undefined,
+        temperature,
+        max_tokens: maxTokens,
         is_default: setDefault || isDefault,
       });
       setSaveSuccess(`Configuration "${configName}" saved successfully!`);
@@ -379,7 +381,7 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
                 type="text"
                 value={modelName}
                 onChange={(e) => setModelName(e.target.value)}
-                placeholder="e.g. qwen2.5:7b, gemini-1.5-flash, gpt-4o"
+                placeholder="e.g. qwen2.5:7b, gemini-2.5-flash, gpt-4o"
                 className="w-full rounded-xl border border-white/10 bg-neutral-900 px-3.5 py-2 text-xs text-white focus:border-blue-500 focus:outline-none font-mono"
               />
             )}

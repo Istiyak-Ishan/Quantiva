@@ -59,15 +59,15 @@ export const useDocumentStore = create<DocumentState>()(
 
       fetchDocuments: async () => {
         try {
-          const { getDocuments } = await import('@/lib/api');
+          const { getDocuments, normalizeDocumentStatus } = await import('@/lib/api');
           const serverDocs = await getDocuments();
           const mappedDocs: Document[] = serverDocs.map((sd) => ({
             id: String(sd.id),
             filename: sd.filename,
-            status: (sd.status as DocumentStatus) || 'ready',
+            status: normalizeDocumentStatus(sd.status),
             uploadProgress: 100,
             chunkCount: sd.chunk_count,
-            failureReason: sd.failure_reason ?? null,
+            failureReason: sd.error_message ?? null,
             addedAt: new Date(sd.created_at).getTime() || Date.now(),
           }));
           set({ documents: mappedDocs }, false, 'fetchDocuments');

@@ -1,6 +1,8 @@
 import axios from 'axios';
 import {
   getBackendConnectionInfo,
+  invalidateConnectionCache,
+  isTauriDesktop,
   createDesktopSSE,
   fetchEventSource,
   type DesktopEventSourceLike,
@@ -21,7 +23,7 @@ export const api = axios.create({
 api.interceptors.request.use(async (config) => {
   const info = await getBackendConnectionInfo();
   if (!config.baseURL || config.baseURL === '/api/v1' || config.baseURL.endsWith('/api/v1')) {
-    config.baseURL = `${info.baseUrl}/api/v1`;
+    config.baseURL = info.baseUrl ? `${info.baseUrl}/api/v1` : '/api/v1';
   }
   if (info.ipcToken && !config.headers.get('X-Quantiva-Token')) {
     config.headers.set('X-Quantiva-Token', info.ipcToken);
@@ -29,16 +31,23 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Browser credentials live only in backend-issued HttpOnly cookies. Serialize
-// refreshes so parallel 401s do not replay a rotating refresh credential.
+// Handle 401 responses: refresh desktop IPC cache when running under Tauri,
+// or fall back to browser HttpOnly cookie refresh only in web/cloud mode.
 let refreshing: Promise<unknown> | null = null;
 api.interceptors.response.use((response) => response, async (error) => {
   const config = error.config as (typeof error.config & { _retried?: boolean }) | undefined;
-  if (error.response?.status === 401 && config && !config._retried && !config.url?.startsWith('/auth/')) {
+  if (error.response?.status === 401 && config && !config._retried) {
     config._retried = true;
-    refreshing ??= api.post('/auth/refresh').finally(() => { refreshing = null; });
-    await refreshing;
-    return api.request(config);
+    if (isTauriDesktop()) {
+      invalidateConnectionCache();
+      config.headers?.delete?.('X-Quantiva-Token');
+      return api.request(config);
+    }
+    if (!config.url?.startsWith('/auth/') && !config.headers?.get?.('X-Quantiva-Token')) {
+      refreshing ??= api.post('/auth/refresh').finally(() => { refreshing = null; });
+      await refreshing;
+      return api.request(config);
+    }
   }
   throw error;
 });
@@ -63,7 +72,9 @@ export const errorMessage = (error: unknown): string => {
     const detail = error.response?.data?.detail;
     if (typeof detail === 'string') return detail;
     if (Array.isArray(detail)) return detail.map((item: { msg?: string }) => item.msg ?? 'Invalid input').join('; ');
+    if (typeof error.response?.data?.message === 'string') return error.response.data.message;
   }
+  if (error instanceof Error && error.message) return error.message;
   return 'Unable to contact Quantiva. Please retry.';
 };
 
@@ -119,23 +130,51 @@ export interface StreamEventData {
 
 // ─── DOCUMENT API ─────────────────────────────────────────────────────────────
 
+export type NormalizedDocumentStatus = 'pending' | 'uploading' | 'processing' | 'ready' | 'failed';
+
+export function normalizeDocumentStatus(status?: string | null): NormalizedDocumentStatus {
+  const s = (status || '').trim().toUpperCase();
+  if (s === 'READY' || s === 'COMPLETED') return 'ready';
+  if (s === 'UPLOADING') return 'uploading';
+  if (s === 'QUEUED' || s === 'PENDING') return 'pending';
+  if (s === 'PROCESSING' || s === 'RUNNING') return 'processing';
+  if (s === 'FAILED' || s === 'CANCELLED' || s === 'INTERRUPTED_NEEDS_RETRY' || s === 'INTERRUPTED') {
+    return 'failed';
+  }
+  return 'processing';
+}
+
 export interface DocumentItem {
   id: string;
+  knowledge_base_id?: string;
   filename: string;
   file_type: string;
-  file_size: number;
-  status: 'pending' | 'uploading' | 'processing' | 'ready' | 'failed';
+  file_size_bytes: number;
+  sha256_hash?: string;
+  status: string;
   chunk_count: number | null;
-  failure_reason?: string | null;
+  error_message?: string | null;
+  ocr_applied?: boolean;
+  metadata?: Record<string, unknown>;
   created_at: string;
+  updated_at?: string;
 }
 
 /**
- * Fetch all documents owned by the user.
+ * Fetch documents scoped to a specific Knowledge Base, or across all Knowledge Bases.
  */
-export const getDocuments = async (): Promise<DocumentItem[]> => {
-  const response = await api.get<DocumentItem[]>('/documents');
-  return response.data;
+export const getDocuments = async (kbId?: string): Promise<DocumentItem[]> => {
+  if (kbId && kbId !== 'all') {
+    return getKBDocuments(kbId);
+  }
+  const kbs = await getKnowledgeBases();
+  if (kbs.length === 0) return [];
+  const perKbDocs = await Promise.all(
+    kbs.map((kb) => getKBDocuments(kb.id).catch(() => [] as DocumentItem[]))
+  );
+  return perKbDocs
+    .flat()
+    .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
 };
 
 /**
@@ -146,18 +185,27 @@ export const deleteDocument = async (docId: string): Promise<void> => {
 };
 
 /**
- * Re-queue a failed (or previously ready) document for indexing.
+ * Re-queue a failed or ready document for desktop indexing.
  */
 export const reindexDocument = async (docId: string): Promise<DocumentUploadResponse> => {
-  const response = await api.post<DocumentUploadResponse>(`/documents/${docId}/reindex`);
-  return response.data;
+  const response = await api.post<{
+    id: string;
+    filename: string;
+    status: string;
+  }>(`/documents/${docId}/reindex`);
+  const norm = normalizeDocumentStatus(response.data.status);
+  return {
+    id: response.data.id,
+    filename: response.data.filename,
+    status: norm === 'ready' || norm === 'failed' ? norm : 'processing',
+  };
 };
 
 export const openDocument = async (docId: string) => {
   const tab = window.open('about:blank', '_blank');
   if (tab) tab.opener = null;
   try {
-    const response = await api.get(`/documents/${docId}/download`, { responseType: 'blob' });
+    const response = await api.get(`/documents/${docId}/file`, { responseType: 'blob' });
     const url = URL.createObjectURL(response.data);
     if (tab) tab.location.href = url;
     else { const link = document.createElement('a'); link.href = url; link.download = 'document'; link.click(); }
@@ -169,19 +217,32 @@ export const openDocument = async (docId: string) => {
 };
 
 /**
- * Upload a document file to the backend.
- * Returns immediately with document ID and 'processing' status.
- * Use `watchDocumentStatus` to get notified when indexing finishes.
+ * Upload a document file to a Knowledge Base (defaulting to the first Knowledge Base).
  */
 export const uploadDocument = async (
   file: File,
   onProgress?: (percent: number) => void,
+  kbId?: string,
 ): Promise<DocumentUploadResponse> => {
-  const formData = new FormData();
-  formData.append('file', file);
+  let targetKbId = kbId;
+  if (!targetKbId) {
+    const kbs = await getKnowledgeBases();
+    if (kbs.length === 0) {
+      throw new Error('Create a Knowledge Base before uploading documents.');
+    }
+    targetKbId = kbs[0].id;
+  }
 
-  const response = await api.post<DocumentUploadResponse>(
-    '/documents/upload',
+  const formData = new FormData();
+  formData.append('files', file);
+
+  const response = await api.post<{
+    uploaded?: Array<{ id: string; filename: string; status: string }>;
+    failed?: Array<{ filename: string; error?: string; message?: string }>;
+    total_uploaded: number;
+    total_failed: number;
+  }>(
+    `/knowledge-bases/${targetKbId}/documents/upload`,
     formData,
     {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -192,92 +253,133 @@ export const uploadDocument = async (
       },
     },
   );
-  return response.data;
+
+  const firstUploaded = response.data.uploaded?.[0];
+  if (firstUploaded) {
+    const norm = normalizeDocumentStatus(firstUploaded.status);
+    return {
+      id: firstUploaded.id,
+      filename: firstUploaded.filename,
+      status: norm === 'ready' || norm === 'failed' ? norm : 'processing',
+    };
+  }
+  const firstFailure = response.data.failed?.[0];
+  throw new Error(firstFailure?.message || firstFailure?.error || 'Upload failed.');
 };
 
 /**
- * Subscribe to SSE status updates for a document while it indexes.
- *
- * Usage:
- *   const es = watchDocumentStatus(docId, (status) => {
- *     if (status.status === 'ready') doSomething()
- *   })
- *   // cleanup: es.close()
+ * Poll desktop document status until ingestion finishes ('ready' or 'failed').
  */
 export const watchDocumentStatus = (
   docId: string,
   onStatus: (data: DocumentStatusResponse) => void,
   onError?: () => void,
 ): EventSource | DesktopEventSourceLike => {
-  const sse = createDesktopSSE(`/documents/${docId}/status`);
+  let closed = false;
+  const wrapper: DesktopEventSourceLike = {
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    close: () => {
+      closed = true;
+      window.clearInterval(timerId);
+    },
+  };
 
-  sse.onmessage = (e) => {
+  const poll = async () => {
+    if (closed) return;
     try {
-      const data: DocumentStatusResponse = JSON.parse(e.data);
-      onStatus(data);
-      if (data.status === 'ready' || data.status === 'failed') {
-        sse.close();
+      const doc = (await api.get<DocumentItem>(`/documents/${docId}`)).data;
+      if (closed) return;
+      const norm = normalizeDocumentStatus(doc.status);
+      const mappedStatus: DocumentStatusResponse['status'] =
+        norm === 'ready' ? 'ready' : norm === 'failed' ? 'failed' : 'processing';
+      onStatus({
+        id: doc.id,
+        status: mappedStatus,
+        chunk_count: doc.chunk_count,
+        failure_reason: doc.error_message ?? null,
+      });
+      if (mappedStatus === 'ready' || mappedStatus === 'failed') {
+        wrapper.close();
       }
     } catch {
-      // ignore malformed events
+      if (!closed) {
+        onError?.();
+        wrapper.close();
+      }
     }
   };
 
-  sse.onerror = () => {
-    onError?.();
-    sse.close();
-  };
+  const timerId = window.setInterval(() => {
+    void poll();
+  }, 1500);
+  void poll();
 
-  return sse;
+  return wrapper;
 };
 
-// ─── SESSION API ──────────────────────────────────────────────────────────────
+// ─── SESSION / CONVERSATION API ──────────────────────────────────────────────
 
 /**
- * Create a new chat session, optionally pre-seeded with document IDs.
- * The backend returns a session_id (UUID) for all future messages.
+ * Create a new desktop conversation in the target (or first) Knowledge Base.
  */
 export const createSession = async (
-  documentIds: string[] = [],
+  _documentIds: string[] = [],
+  kbId?: string,
 ): Promise<SessionResponse> => {
-  const response = await api.post<SessionResponse>('/chat/sessions', {
-    document_ids: documentIds,
-  });
-  return response.data;
+  let targetKbId = kbId;
+  if (!targetKbId) {
+    const kbs = await getKnowledgeBases();
+    if (kbs.length === 0) {
+      throw new Error('Create a Knowledge Base before starting a conversation.');
+    }
+    targetKbId = kbs[0].id;
+  }
+  const conv = await createConversation({ knowledge_base_id: targetKbId });
+  return { session_id: conv.id };
 };
 
 /**
- * Fetch all sessions for the current user.
+ * Fetch recent desktop conversations (optionally scoped by Knowledge Base).
  */
-export const getSessions = async () => {
-  const response = await api.get('/chat/sessions');
-  return response.data as Array<{
-    id: string;
-    title: string | null;
-    created_at: string;
-  }>;
+export const getSessions = async (kbId?: string): Promise<Array<{
+  id: string;
+  knowledge_base_id?: string;
+  title: string | null;
+  created_at: string;
+}>> => {
+  return listConversations(kbId);
 };
 
 /**
- * Delete a session and clear its Redis memory.
+ * Delete a desktop conversation.
  */
 export const deleteSession = async (sessionId: string) => {
-  await api.delete(`/chat/sessions/${sessionId}`);
+  await deleteConversation(sessionId);
 };
 
 // ─── CHAT API ─────────────────────────────────────────────────────────────────
 
 /**
- * Fetch message history for a session from Redis hot storage.
- * Returns an array of BackendMessage objects.
+ * Fetch persisted message history for a desktop conversation.
  */
 export const getHistory = async (
   sessionId: string,
 ): Promise<BackendMessage[]> => {
-  const response = await api.get<BackendMessage[]>(
-    `/chat/sessions/${sessionId}/history`,
-  );
-  return response.data;
+  const messages = await getConversationMessages(sessionId);
+  return messages.map((msg) => ({
+    id: msg.id,
+    role: msg.role,
+    content: msg.content,
+    citations: msg.citations?.map((c) => ({
+      doc_id: c.document_id,
+      filename: c.source_file,
+      page_or_row: c.page_number ?? 1,
+      text_excerpt: c.quote_snippet,
+    })),
+    created_at: msg.created_at,
+  }));
 };
 
 /**
@@ -316,6 +418,9 @@ export interface SystemHealth {
   startup_status: string;
   sqlite_status: string;
   vector_store_status: string;
+}
+
+export interface SystemInfo extends SystemHealth {
   data_directory: string;
   database_path: string;
 }
@@ -448,9 +553,17 @@ export interface RetrievalConfig {
   enable_reranking: boolean;
   reranker_provider?: string | null;
   reranker_model?: string | null;
+  reranker_base_url?: string | null;
+  reranker_has_api_key?: boolean;
+  reranker_api_key?: string | null;
+  base_url?: string | null;
+  api_key?: string | null;
   final_top_k: number;
   enable_agentic_mode: boolean;
   max_agent_iterations: number;
+  enable_python_sandbox?: boolean;
+  enable_data_analyst?: boolean;
+  citation_strictness?: 'strict' | 'balanced' | 'lenient';
   is_default: boolean;
 }
 
@@ -483,8 +596,30 @@ export const getSystemHealth = async (): Promise<SystemHealth> => {
   return (await api.get<SystemHealth>('/system/health')).data;
 };
 
+export const getSystemInfo = async (): Promise<SystemInfo> => {
+  return (await api.get<SystemInfo>('/system/info')).data;
+};
+
+export type SystemOperatingMode = 'fully_local' | 'hybrid' | 'cloud';
+
+export interface SystemModeResponse {
+  operating_mode: SystemOperatingMode;
+  onboarding_completed: boolean;
+}
+
 export const getSystemHardware = async (): Promise<SystemHardware> => {
   return (await api.get<SystemHardware>('/system/hardware')).data;
+};
+
+export const getSystemMode = async (): Promise<SystemModeResponse> => {
+  return (await api.get<SystemModeResponse>('/system/mode')).data;
+};
+
+export const updateSystemMode = async (payload: {
+  operating_mode: SystemOperatingMode;
+  onboarding_completed?: boolean;
+}): Promise<SystemModeResponse> => {
+  return (await api.put<SystemModeResponse>('/system/mode', payload)).data;
 };
 
 export const getOllamaStatus = async (): Promise<OllamaStatus> => {
@@ -515,6 +650,8 @@ export const createLLMConfig = async (payload: {
   model_name: string;
   base_url?: string | null;
   api_key?: string | null;
+  temperature?: number;
+  max_tokens?: number;
   is_default?: boolean;
 }): Promise<LLMConfig> => {
   return (await api.post<LLMConfig>('/models/llm', payload)).data;
@@ -731,13 +868,23 @@ export const getKBDocuments = async (
 export const uploadKBDocuments = async (
   kbId: string,
   files: File[]
-): Promise<{ total_uploaded: number; total_failed: number }> => {
+): Promise<{
+  uploaded?: Array<{ id: string; filename: string; status: string }>;
+  failed?: Array<{ filename: string; error: string; message: string; existing_document_id?: string }>;
+  total_uploaded: number;
+  total_failed: number;
+}> => {
   const formData = new FormData();
   for (const file of files) {
     formData.append('files', file);
   }
   return (
-    await api.post<{ total_uploaded: number; total_failed: number }>(
+    await api.post<{
+      uploaded?: Array<{ id: string; filename: string; status: string }>;
+      failed?: Array<{ filename: string; error: string; message: string; existing_document_id?: string }>;
+      total_uploaded: number;
+      total_failed: number;
+    }>(
       `/knowledge-bases/${kbId}/documents/upload`,
       formData,
       { headers: { 'Content-Type': 'multipart/form-data' } }
@@ -936,12 +1083,16 @@ export const streamConversationAsk = (
     onReasoningDelta?: (text: string) => void;
     onDone?: (data: { usage?: Record<string, unknown>; latency_ms?: number }) => void;
     onError?: (err: unknown) => void;
-  }
+  },
+  signal?: AbortSignal
 ): (() => void) => {
   const controller = new AbortController();
+  const combinedSignal = signal
+    ? AbortSignal.any([controller.signal, signal])
+    : controller.signal;
   void fetchEventSource(`/conversations/${convId}/ask`, {
     method: 'POST',
-    signal: controller.signal,
+    signal: combinedSignal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       query: payload.query,

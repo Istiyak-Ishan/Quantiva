@@ -32,6 +32,7 @@ import {
   getEmbeddingConfigs,
   getSessions,
   getProcessingJobs,
+  normalizeDocumentStatus,
   KnowledgeBaseItem,
   DocumentItem,
   StorageStatus,
@@ -45,6 +46,7 @@ import { CreateKBModal } from '@/components/knowledge-bases/CreateKBModal';
 
 interface SessionItem {
   id: string;
+  knowledge_base_id?: string;
   title: string | null;
   created_at: string;
 }
@@ -224,7 +226,7 @@ export default function DashboardPage() {
           <div className="mt-3">
             <span className="text-2xl font-bold text-white">{docs.length}</span>
             <p className="text-[10px] text-neutral-500 mt-0.5">
-              {docs.filter((d) => d.status === 'ready').length} ready to search
+              {docs.filter((d) => normalizeDocumentStatus(d.status) === 'ready').length} ready to search
             </p>
           </div>
         </Link>
@@ -418,7 +420,7 @@ export default function DashboardPage() {
               {sessions.slice(0, 5).map((s) => (
                 <Link
                   key={s.id}
-                  href={`/chat/?sessionId=${s.id}`}
+                  href={`/chat/?convId=${s.id}${s.knowledge_base_id ? `&kbId=${s.knowledge_base_id}` : ''}`}
                   className="py-3 flex items-center justify-between hover:bg-white/[0.02] px-2 rounded-lg transition-colors group"
                 >
                   <div className="min-w-0 space-y-0.5">

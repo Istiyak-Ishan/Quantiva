@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   getBackendConnectionInfo,
+  invalidateConnectionCache,
   isTauriDesktop,
   invokeTauriCommand,
 } from '@/lib/api-client';
@@ -14,11 +15,14 @@ import {
   Database,
   Layers,
   Sparkles,
-  CheckCircle2,
   Loader2,
   HardDrive,
   Cpu,
 } from 'lucide-react';
+
+const COLD_START_DEADLINE_SECONDS = 90;
+const INITIAL_POLL_DELAY_MS = 250;
+const MAX_POLL_DELAY_MS = 3000;
 
 interface BackendStartupGateProps {
   children: React.ReactNode;
@@ -32,97 +36,134 @@ export function BackendStartupGate({ children }: BackendStartupGateProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [healthData, setHealthData] = useState<SystemHealth | null>(null);
   const [isRetrying, setIsRetrying] = useState<boolean>(false);
+  const [isDesktop, setIsDesktop] = useState<boolean>(true);
+  const pollingCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    setIsDesktop(isTauriDesktop());
+  }, []);
 
   const checkHealth = useCallback(async (): Promise<boolean> => {
     try {
       const info = await getBackendConnectionInfo();
-      if (!info.baseUrl) return false;
+      if (!info.ipcToken || (isTauriDesktop() && !info.baseUrl)) {
+        invalidateConnectionCache();
+        return false;
+      }
 
       const health = await getSystemHealth();
       setHealthData(health);
 
-      if (health.status === 'ok' || health.sqlite_status === 'connected') {
+      const isHealthyStatus =
+        health.status === 'healthy' || health.status === 'ok';
+      const isStartupReady = health.startup_status === 'ready';
+      const isVectorReady =
+        health.vector_store_status === 'connected' ||
+        health.vector_store_status === 'ready';
+
+      if (isHealthyStatus && isStartupReady && isVectorReady) {
         setStatus('healthy');
         return true;
       }
       return false;
     } catch {
+      invalidateConnectionCache();
       return false;
     }
   }, []);
 
   const startPolling = useCallback(() => {
+    pollingCleanupRef.current?.();
     setStatus('initializing');
     setErrorMessage(null);
     setElapsed(0);
+    setStage('init');
+    setMessage('Connecting to Quantiva desktop backend…');
 
     let active = true;
-    let timer: NodeJS.Timeout | null = null;
-    let secondsTimer: NodeJS.Timeout | null = null;
-    let currentSeconds = 0;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let secondsTimer: ReturnType<typeof setInterval> | null = null;
+    const startedAtMs = Date.now();
+    let delayMs = INITIAL_POLL_DELAY_MS;
+
+    const cleanup = () => {
+      active = false;
+      if (pollTimer) clearTimeout(pollTimer);
+      if (secondsTimer) clearInterval(secondsTimer);
+    };
+    pollingCleanupRef.current = cleanup;
 
     secondsTimer = setInterval(() => {
       if (!active) return;
-      currentSeconds += 1;
+      const currentSeconds = Math.floor((Date.now() - startedAtMs) / 1000);
       setElapsed(currentSeconds);
 
-      if (currentSeconds < 2) {
+      if (currentSeconds < 3) {
         setStage('init');
         setMessage('Connecting to Quantiva desktop backend…');
-      } else if (currentSeconds < 5) {
+      } else if (currentSeconds < 10) {
         setStage('database');
         setMessage('Initializing SQLite database & WAL journal…');
-      } else if (currentSeconds < 10) {
+      } else if (currentSeconds < 30) {
         setStage('storage');
         setMessage('Mounting local vector store & document storage…');
-      } else if (currentSeconds < 25) {
+      } else if (currentSeconds < COLD_START_DEADLINE_SECONDS) {
         setStage('providers');
-        setMessage('Detecting local hardware & AI model providers…');
-      } else if (currentSeconds >= 30) {
-        if (active) {
-          setStatus('error');
-          setErrorMessage(
-            'Backend health check timed out after 30 seconds. The backend process may have encountered an issue starting up.',
-          );
-        }
+        setMessage('Loading AI runtime & detecting hardware capabilities…');
+      } else {
+        cleanup();
+        setStatus('error');
+        setErrorMessage(
+          `Backend health check timed out after ${COLD_START_DEADLINE_SECONDS} seconds. The backend process may have encountered an issue starting up.`,
+        );
       }
-    }, 1000);
+    }, 500);
 
     const poll = async () => {
       if (!active) return;
       const isHealthy = await checkHealth();
       if (isHealthy) {
-        if (secondsTimer) clearInterval(secondsTimer);
+        cleanup();
         return;
       }
-      if (active && currentSeconds < 30) {
-        timer = setTimeout(poll, 400);
+      const elapsedMs = Date.now() - startedAtMs;
+      const deadlineMs = COLD_START_DEADLINE_SECONDS * 1000;
+      if (active && elapsedMs < deadlineMs) {
+        const remainingMs = deadlineMs - elapsedMs;
+        const sleepMs = Math.min(delayMs, remainingMs);
+        delayMs = Math.min(MAX_POLL_DELAY_MS, Math.round(delayMs * 1.5));
+        pollTimer = setTimeout(poll, sleepMs);
       }
     };
 
     void poll();
 
-    return () => {
-      active = false;
-      if (timer) clearTimeout(timer);
-      if (secondsTimer) clearInterval(secondsTimer);
-    };
+    return cleanup;
   }, [checkHealth]);
 
   useEffect(() => {
     const cleanup = startPolling();
-    return cleanup;
+    return () => {
+      cleanup();
+      if (pollingCleanupRef.current === cleanup) {
+        pollingCleanupRef.current = null;
+      }
+    };
   }, [startPolling]);
 
   const handleRetry = async () => {
     setIsRetrying(true);
     setErrorMessage(null);
+    invalidateConnectionCache();
     try {
       if (isTauriDesktop()) {
         await invokeTauriCommand('restart_backend');
       }
+      invalidateConnectionCache();
       startPolling();
     } catch (err) {
+      invalidateConnectionCache();
+      setStatus('error');
       setErrorMessage(
         err instanceof Error
           ? err.message
@@ -138,7 +179,7 @@ export function BackendStartupGate({ children }: BackendStartupGateProps) {
       if (isTauriDesktop()) {
         await invokeTauriCommand('open_data_folder', { subfolder: 'logs' });
       } else {
-        window.alert('Logs are stored at: %LOCALAPPDATA%\\Quantiva\\logs\\backend.log');
+        window.alert('Container logs: run "docker compose logs -f backend" in your terminal.');
       }
     } catch (err) {
       console.error('Failed to open logs folder:', err);
@@ -180,14 +221,18 @@ export function BackendStartupGate({ children }: BackendStartupGateProps) {
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
                   {message}
                 </span>
-                <span className="tabular-nums font-mono text-neutral-500">{elapsed}s / 30s</span>
+                <span className="tabular-nums font-mono text-neutral-500">
+                  {elapsed}s / {COLD_START_DEADLINE_SECONDS}s
+                </span>
               </div>
 
               {/* Progress Bar */}
               <div className="h-2 w-full overflow-hidden rounded-full bg-white/5 p-0.5">
                 <div
                   className="h-full rounded-full bg-gradient-to-r from-blue-500 via-teal-400 to-indigo-500 transition-all duration-500 ease-out"
-                  style={{ width: `${Math.min(100, Math.max(12, (elapsed / 30) * 100))}%` }}
+                  style={{
+                    width: `${Math.min(100, Math.max(8, (elapsed / COLD_START_DEADLINE_SECONDS) * 100))}%`,
+                  }}
                 />
               </div>
             </div>
@@ -230,7 +275,10 @@ export function BackendStartupGate({ children }: BackendStartupGateProps) {
                 <div className="flex flex-col space-y-1">
                   <h3 className="text-sm font-semibold text-red-200">Backend Startup Failure</h3>
                   <p className="text-xs text-red-300/80 leading-relaxed">
-                    {errorMessage || 'Unable to establish loopback connection to quantiva-backend.exe.'}
+                    {errorMessage ||
+                      (isDesktop
+                        ? 'Unable to establish loopback connection to quantiva-backend.exe.'
+                        : 'Unable to reach Quantiva FastAPI backend service.')}
                   </p>
                   {healthData && (
                     <div className="mt-2 text-[10px] font-mono text-red-400/90">
@@ -269,7 +317,11 @@ export function BackendStartupGate({ children }: BackendStartupGateProps) {
       {/* Footer Info */}
       <div className="mt-8 flex items-center gap-2 text-[11px] text-neutral-600 font-mono">
         <HardDrive className="h-3 w-3" />
-        <span>127.0.0.1 Loopback Isolation • Windows Desktop Edition</span>
+        <span>
+          {isDesktop
+            ? '127.0.0.1 Loopback Isolation • Windows Desktop Edition'
+            : 'Containerized Web Demo • Hybrid RAG Engine'}
+        </span>
       </div>
     </div>
   );

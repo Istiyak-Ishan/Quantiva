@@ -1,38 +1,28 @@
 "use client";
 
 import React, { useEffect, useRef } from 'react';
-import {
-  FileText,
-  X,
-  ExternalLink,
-  Layers,
-  Sparkles,
-  CheckCircle2,
-  Table as TableIcon,
-  Copy,
-  Check,
-  ChevronRight,
-  Quote,
-} from 'lucide-react';
-import { RetrievedChunk, StructuredCitation } from '@/lib/api';
+import { FileText, X, Layers, Copy, Check, Quote } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
+import { useChatStore } from '@/store/useChatStore';
 
-interface EvidencePanelProps {
-  isOpen: boolean;
-  onClose: () => void;
-  chunks: RetrievedChunk[];
-  citations: StructuredCitation[];
-  activeCitationIndex: number | null;
-  onSelectCitation?: (index: number) => void;
-}
-
-export function EvidencePanel({
-  isOpen,
-  onClose,
-  chunks,
-  citations,
-  activeCitationIndex,
-  onSelectCitation,
-}: EvidencePanelProps) {
+export function EvidencePanel() {
+  const {
+    isOpen,
+    chunks,
+    citations,
+    activeCitationIndex,
+    setEvidenceOpen,
+    selectCitation,
+  } = useChatStore(
+    useShallow((s) => ({
+      isOpen: s.evidenceOpen,
+      chunks: s.evidenceChunks,
+      citations: s.evidenceCitations,
+      activeCitationIndex: s.activeCitationIndex,
+      setEvidenceOpen: s.setEvidenceOpen,
+      selectCitation: s.selectCitation,
+    })),
+  );
   const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
 
@@ -81,7 +71,7 @@ export function EvidencePanel({
 
         <button
           type="button"
-          onClick={onClose}
+          onClick={() => setEvidenceOpen(false)}
           className="rounded-lg p-1.5 text-neutral-400 hover:bg-white/5 hover:text-white transition-colors"
           title="Close Evidence Panel"
         >
@@ -102,7 +92,7 @@ export function EvidencePanel({
                 <button
                   key={c.marker}
                   type="button"
-                  onClick={() => onSelectCitation?.(c.index)}
+                  onClick={() => selectCitation(c.index)}
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-mono transition-all ${
                     isActive
                       ? 'bg-blue-600 text-white font-bold shadow-sm shadow-blue-600/30 ring-1 ring-blue-400'

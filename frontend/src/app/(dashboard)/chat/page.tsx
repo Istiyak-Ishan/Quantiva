@@ -23,9 +23,10 @@
  */
 
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
-import ReactMarkdown from 'react-markdown';
+import { useSearchParams } from 'next/navigation';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Sparkles,
   Send,
@@ -35,15 +36,12 @@ import {
   MessageSquare,
   Layers,
   Bot,
-  Brain,
   ChevronLeft,
   ChevronRight,
   Loader2,
   Database,
   Cpu,
   Clock,
-  ExternalLink,
-  ChevronDown,
 } from 'lucide-react';
 import {
   getKnowledgeBases,
@@ -55,11 +53,9 @@ import {
   streamConversationAsk,
   KnowledgeBaseItem,
   LLMConfig,
-  ConversationItem,
   ConversationMessage,
-  RetrievedChunk,
-  StructuredCitation,
 } from '@/lib/api';
+import { useChatStore } from '@/store/useChatStore';
 import { EvidencePanel } from '@/components/chat/EvidencePanel';
 import { StreamingStageIndicator } from '@/components/chat/StreamingStageIndicator';
 import { AgentReasoningTrace } from '@/components/chat/AgentReasoningTrace';
@@ -72,52 +68,120 @@ interface MarkdownAnswerProps {
   isStreaming?: boolean;
 }
 
+function renderTextWithCitations(
+  text: string,
+  onCitationClick: (index: number) => void,
+): React.ReactNode {
+  // Tokenize inline/display LaTeX math ($...$ / $$...$$) first so brackets inside
+  // math formulas are never mistaken for citation markers, and transform prose [n].
+  const tokenPattern = /(\$\$[\s\S]*?\$\$|\$[^$\n]+?\$|\[(\d+)\])/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const digitStr = match[2];
+    if (digitStr !== undefined) {
+      const citIndex = Number(digitStr);
+      nodes.push(
+        <button
+          key={`cite-${match.index}-${citIndex}`}
+          type="button"
+          onClick={() => onCitationClick(citIndex)}
+          className="inline-flex items-center justify-center px-1.5 py-0.5 mx-0.5 rounded text-[11px] font-mono font-bold bg-blue-500/20 text-blue-400 hover:bg-blue-500/35 hover:text-blue-300 border border-blue-500/30 transition-all cursor-pointer align-baseline"
+          title={`View supporting citation [${citIndex}] in Evidence Drawer`}
+        >
+          [{citIndex}]
+        </button>,
+      );
+    } else {
+      nodes.push(match[0]);
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex === 0) {
+    return text;
+  }
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function renderNodeWithCitations(
+  children: React.ReactNode,
+  onCitationClick: (index: number) => void,
+): React.ReactNode {
+  return React.Children.map(children, (child) => {
+    if (typeof child === 'string') {
+      return renderTextWithCitations(child, onCitationClick);
+    }
+    if (!React.isValidElement<{ children?: React.ReactNode }>(child)) {
+      return child;
+    }
+    // Never rewrite content inside code, pre, links, or interactive buttons.
+    if (
+      typeof child.type === 'string' &&
+      (child.type === 'code' ||
+        child.type === 'pre' ||
+        child.type === 'a' ||
+        child.type === 'button')
+    ) {
+      return child;
+    }
+    if (child.props && child.props.children !== undefined) {
+      return React.cloneElement(child, {
+        ...child.props,
+        children: renderNodeWithCitations(child.props.children, onCitationClick),
+      });
+    }
+    return child;
+  });
+}
+
 function MarkdownAnswer({
   content,
   onCitationClick,
   isStreaming = false,
 }: MarkdownAnswerProps) {
-  // Transform inline markers like [1] or [2] into markdown links [#cite-1](#cite-1)
-  // so ReactMarkdown renders an <a> tag that we intercept.
-  const formattedContent = content.replace(
-    /\[(\d+)\]/g,
-    '[[cite-$1]](#cite-$1)'
-  );
+  const markdownComponents: Components = {
+    a: ({ href, children }) => (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-blue-400 hover:underline"
+      >
+        {children}
+      </a>
+    ),
+    p: ({ children }) => <p>{renderNodeWithCitations(children, onCitationClick)}</p>,
+    li: ({ children }) => <li>{renderNodeWithCitations(children, onCitationClick)}</li>,
+    blockquote: ({ children }) => (
+      <blockquote>{renderNodeWithCitations(children, onCitationClick)}</blockquote>
+    ),
+    td: ({ children }) => <td>{renderNodeWithCitations(children, onCitationClick)}</td>,
+    th: ({ children }) => <th>{renderNodeWithCitations(children, onCitationClick)}</th>,
+    h1: ({ children }) => <h1>{renderNodeWithCitations(children, onCitationClick)}</h1>,
+    h2: ({ children }) => <h2>{renderNodeWithCitations(children, onCitationClick)}</h2>,
+    h3: ({ children }) => <h3>{renderNodeWithCitations(children, onCitationClick)}</h3>,
+    h4: ({ children }) => <h4>{renderNodeWithCitations(children, onCitationClick)}</h4>,
+    h5: ({ children }) => <h5>{renderNodeWithCitations(children, onCitationClick)}</h5>,
+    h6: ({ children }) => <h6>{renderNodeWithCitations(children, onCitationClick)}</h6>,
+  };
 
   return (
     <div className="text-[13px] md:text-[14px] leading-relaxed break-words text-neutral-200 select-text [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2 [&_pre]:overflow-x-auto [&_pre]:bg-neutral-950/80 [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:border [&_pre]:border-white/10 [&_pre]:my-2 [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-white/10 [&_td]:p-2 [&_th]:border [&_th]:border-white/10 [&_th]:p-2 [&_th]:bg-white/5 [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-semibold [&_h3]:text-sm [&_h3]:font-semibold">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         skipHtml
-        components={{
-          a: ({ href, children }) => {
-            if (href?.startsWith('#cite-')) {
-              const citIndex = Number(href.replace('#cite-', ''));
-              return (
-                <button
-                  type="button"
-                  onClick={() => onCitationClick(citIndex)}
-                  className="inline-flex items-center justify-center px-1.5 py-0.5 mx-0.5 rounded text-[11px] font-mono font-bold bg-blue-500/20 text-blue-400 hover:bg-blue-500/35 hover:text-blue-300 border border-blue-500/30 transition-all cursor-pointer align-baseline"
-                  title={`View supporting citation [${citIndex}] in Evidence Drawer`}
-                >
-                  [{citIndex}]
-                </button>
-              );
-            }
-            return (
-              <a
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-blue-400 hover:underline"
-              >
-                {children}
-              </a>
-            );
-          },
-        }}
+        components={markdownComponents}
       >
-        {formattedContent}
+        {content}
       </ReactMarkdown>
       {isStreaming && (
         <span
@@ -132,46 +196,102 @@ function MarkdownAnswer({
 // ─── CHAT WORKSPACE INNER COMPONENT ───────────────────────────────────────────
 
 function ChatWorkspace() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const urlConvId = searchParams.get('convId') || searchParams.get('sessionId') || '';
   const urlKbId = searchParams.get('kbId') || '';
 
-  // Data selections
+  // Local UI-only state
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseItem[]>([]);
   const [selectedKbId, setSelectedKbId] = useState<string>(urlKbId);
   const [llmConfigs, setLlmConfigs] = useState<LLMConfig[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>('');
-  const [mode, setMode] = useState<'direct' | 'agentic'>('agentic');
-
-  // Sidebar & conversations
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [conversations, setConversations] = useState<ConversationItem[]>([]);
-  const [activeConvId, setActiveConvId] = useState<string>(urlConvId);
-  const [loadingConversations, setLoadingConversations] = useState(true);
-
-  // Message history & streaming
-  const [messages, setMessages] = useState<ConversationMessage[]>([]);
-  const [loadingMessages, setLoadingMessages] = useState(false);
   const [input, setInput] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [currentStage, setCurrentStage] = useState<string | null>(null);
-  const [streamingAnswer, setStreamingAnswer] = useState<string>('');
-  const [streamingReasoning, setStreamingReasoning] = useState<string>('');
-  const [streamingSources, setStreamingSources] = useState<RetrievedChunk[]>([]);
-  const [streamingCitations, setStreamingCitations] = useState<StructuredCitation[]>([]);
 
-  // Evidence panel state
-  const [evidenceOpen, setEvidenceOpen] = useState(false);
-  const [evidenceChunks, setEvidenceChunks] = useState<RetrievedChunk[]>([]);
-  const [evidenceCitations, setEvidenceCitations] = useState<StructuredCitation[]>([]);
-  const [activeCitationIndex, setActiveCitationIndex] = useState<number | null>(null);
-
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  // Shared chat & citation Zustand slices
+  const {
+    mode,
+    conversations,
+    activeConvId,
+    loadingConversations,
+    messages,
+    loadingMessages,
+    isStreaming,
+    currentStage,
+    streamingAnswer,
+    streamingReasoning,
+    streamingSources,
+    streamingCitations,
+    errorBanner,
+    evidenceOpen,
+    evidenceChunkCount,
+    setMode,
+    setActiveConvId,
+    setErrorBanner,
+    toggleEvidence,
+    openCitation,
+  } = useChatStore(
+    useShallow((s) => ({
+      mode: s.mode,
+      conversations: s.conversations,
+      activeConvId: s.activeConvId,
+      loadingConversations: s.loadingConversations,
+      messages: s.messages,
+      loadingMessages: s.loadingMessages,
+      isStreaming: s.isStreaming,
+      currentStage: s.currentStage,
+      streamingAnswer: s.streamingAnswer,
+      streamingReasoning: s.streamingReasoning,
+      streamingSources: s.streamingSources,
+      streamingCitations: s.streamingCitations,
+      errorBanner: s.errorBanner,
+      evidenceOpen: s.evidenceOpen,
+      evidenceChunkCount: s.evidenceChunks.length,
+      setMode: s.setMode,
+      setActiveConvId: s.setActiveConvId,
+      setErrorBanner: s.setErrorBanner,
+      toggleEvidence: s.toggleEvidence,
+      openCitation: s.openCitation,
+    })),
+  );
 
   const abortStreamRef = useRef<(() => void) | null>(null);
+  const selectedKbIdRef = useRef<string>(selectedKbId);
+  const activeStreamRunRef = useRef<number>(0);
+  const skipNextLoadForConvRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const abortActiveStream = useCallback(() => {
+    activeStreamRunRef.current += 1;
+    if (abortStreamRef.current) {
+      abortStreamRef.current();
+      abortStreamRef.current = null;
+    }
+    useChatStore.getState().resetStream();
+  }, []);
+
+  useEffect(() => {
+    if (urlConvId) {
+      useChatStore.getState().setActiveConvId(urlConvId);
+    }
+  }, [urlConvId]);
+
+  useEffect(() => {
+    selectedKbIdRef.current = selectedKbId;
+  }, [selectedKbId]);
+
+  // Abort any in-flight SSE stream on unmount
+  useEffect(() => {
+    return () => {
+      activeStreamRunRef.current += 1;
+      if (abortStreamRef.current) {
+        abortStreamRef.current();
+        abortStreamRef.current = null;
+      }
+      useChatStore.getState().resetStream();
+    };
+  }, []);
 
   // Auto-scroll on message updates
   useEffect(() => {
@@ -213,71 +333,72 @@ function ChatWorkspace() {
 
   // Load conversations when selectedKbId changes
   useEffect(() => {
+    abortActiveStream();
     if (!selectedKbId) return;
 
     let active = true;
-    setLoadingConversations(true);
+    useChatStore.getState().setLoadingConversations(true);
 
     listConversations(selectedKbId)
       .then((convs) => {
         if (!active) return;
-        setConversations(convs);
+        const store = useChatStore.getState();
+        store.setConversations(convs);
         if (convs.length > 0) {
-          // If current activeConvId is not in this KB's conversations, switch to first
-          const found = convs.some((c) => c.id === activeConvId);
+          const found = convs.some((c) => c.id === store.activeConvId);
           if (!found) {
-            setActiveConvId(convs[0].id);
+            store.setActiveConvId(convs[0].id);
           }
         } else {
-          setActiveConvId('');
-          setMessages([]);
+          store.setActiveConvId('');
+          store.setMessages([]);
         }
       })
       .catch((err) => {
         console.error('Error fetching conversations:', err);
       })
       .finally(() => {
-        if (active) setLoadingConversations(false);
+        if (active) useChatStore.getState().setLoadingConversations(false);
       });
 
     return () => {
       active = false;
     };
-  }, [selectedKbId]);
+  }, [selectedKbId, abortActiveStream]);
 
   // Load messages when activeConvId changes
   useEffect(() => {
+    if (activeConvId && skipNextLoadForConvRef.current === activeConvId) {
+      skipNextLoadForConvRef.current = null;
+      return;
+    }
+
+    abortActiveStream();
+
     if (!activeConvId) {
-      setMessages([]);
+      useChatStore.getState().setMessages([]);
       return;
     }
 
     let active = true;
-    setLoadingMessages(true);
+    useChatStore.getState().setLoadingMessages(true);
 
     getConversationMessages(activeConvId)
       .then((msgs) => {
-        if (!active) return;
-        setMessages(msgs);
-
-        // If the conversation already has an assistant message with citations, prime the evidence panel
-        const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');
-        if (lastAsst?.retrieved_chunks && lastAsst.retrieved_chunks.length > 0) {
-          setEvidenceChunks(lastAsst.retrieved_chunks);
-          setEvidenceCitations(lastAsst.citations || []);
-        }
+        if (!active || useChatStore.getState().activeConvId !== activeConvId) return;
+        useChatStore.getState().hydrateMessages(msgs);
       })
       .catch((err) => {
         console.error('Failed to load conversation messages:', err);
       })
       .finally(() => {
-        if (active) setLoadingMessages(false);
+        if (active) useChatStore.getState().setLoadingMessages(false);
       });
 
     return () => {
       active = false;
     };
-  }, [activeConvId]);
+  }, [activeConvId, abortActiveStream]);
 
   // Create new conversation
   const handleCreateNewConversation = async () => {
@@ -288,13 +409,8 @@ function ChatWorkspace() {
         title: 'New Conversation',
         model_config_id: selectedModelId || undefined,
       });
-      setConversations((prev) => [newConv, ...prev]);
-      setActiveConvId(newConv.id);
-      setMessages([]);
-      setEvidenceChunks([]);
-      setEvidenceCitations([]);
-      setActiveCitationIndex(null);
-    } catch (err) {
+      useChatStore.getState().startNewConversationState(newConv);
+    } catch {
       setErrorBanner('Failed to create a new conversation. Please verify backend status.');
     }
   };
@@ -305,87 +421,61 @@ function ChatWorkspace() {
     if (!window.confirm('Delete this conversation and its message history?')) return;
     try {
       await deleteConversation(convId);
-      const remaining = conversations.filter((c) => c.id !== convId);
-      setConversations(remaining);
-      if (activeConvId === convId) {
-        if (remaining.length > 0) {
-          setActiveConvId(remaining[0].id);
-        } else {
-          setActiveConvId('');
-          setMessages([]);
-        }
-      }
-    } catch (err) {
+      useChatStore.getState().removeConversation(convId);
+    } catch {
       setErrorBanner('Failed to delete conversation.');
     }
   };
 
-  // Open evidence drawer for a specific citation
-  const handleCitationClick = useCallback(
-    (
-      citationIndex: number,
-      chunksOverride?: RetrievedChunk[],
-      citationsOverride?: StructuredCitation[]
-    ) => {
-      if (chunksOverride) setEvidenceChunks(chunksOverride);
-      if (citationsOverride) setEvidenceCitations(citationsOverride);
-      setActiveCitationIndex(citationIndex);
-      setEvidenceOpen(true);
-    },
-    []
-  );
-
   // Stop active stream
   const handleStopStream = () => {
-    if (abortStreamRef.current) {
-      abortStreamRef.current();
-      abortStreamRef.current = null;
-    }
-    setIsStreaming(false);
-    setCurrentStage(null);
+    abortActiveStream();
   };
 
   // Send question
   const handleSend = async (overridePrompt?: string) => {
     const queryText = (overridePrompt ?? input).trim();
-    if (!queryText || isStreaming) return;
+    if (!queryText || useChatStore.getState().isStreaming) return;
 
     if (!selectedKbId) {
       setErrorBanner('Please select a Knowledge Base before sending queries.');
       return;
     }
 
-    let targetConvId = activeConvId;
+    const requestKbId = selectedKbId;
+    let targetConvId = useChatStore.getState().activeConvId;
 
     // Create conversation on the fly if none active
     if (!targetConvId) {
       try {
-        const kb = knowledgeBases.find((k) => k.id === selectedKbId);
         const title = queryText.length > 30 ? `${queryText.slice(0, 30)}…` : queryText;
         const newConv = await createConversation({
-          knowledge_base_id: selectedKbId,
+          knowledge_base_id: requestKbId,
           title,
           model_config_id: selectedModelId || undefined,
         });
-        setConversations((prev) => [newConv, ...prev]);
-        setActiveConvId(newConv.id);
+        if (selectedKbIdRef.current !== requestKbId) {
+          return;
+        }
+        skipNextLoadForConvRef.current = newConv.id;
+        const store = useChatStore.getState();
+        store.prependConversation(newConv);
+        store.setActiveConvId(newConv.id);
         targetConvId = newConv.id;
-      } catch (err) {
+      } catch {
         setErrorBanner('Failed to initialize conversation for query.');
         return;
       }
     }
 
-    setInput('');
-    setErrorBanner(null);
-    setIsStreaming(true);
-    setCurrentStage('Searching Dense & FTS5 Indexes…');
-    setStreamingAnswer('');
-    setStreamingReasoning('');
-    setStreamingSources([]);
-    setStreamingCitations([]);
+    abortActiveStream();
+    const streamRunId = activeStreamRunRef.current;
+    const isStaleStream = () =>
+      streamRunId !== activeStreamRunRef.current ||
+      useChatStore.getState().activeConvId !== targetConvId ||
+      selectedKbIdRef.current !== requestKbId;
 
-    // Optimistically insert user turn
+    setInput('');
     const optimisticUserTurn: ConversationMessage = {
       id: `temp-user-${Date.now()}`,
       conversation_id: targetConvId,
@@ -393,78 +483,69 @@ function ChatWorkspace() {
       content: queryText,
       created_at: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, optimisticUserTurn]);
+    useChatStore
+      .getState()
+      .startStream('Searching Dense & FTS5 Indexes…', optimisticUserTurn);
 
-    let accumulatedAnswer = '';
-    let accumulatedReasoning = '';
-    let capturedSources: RetrievedChunk[] = [];
-    let capturedCitations: StructuredCitation[] = [];
-
-    const abortFn = streamConversationAsk(
+    const streamController = new AbortController();
+    const stopStream = streamConversationAsk(
       targetConvId,
       {
         query: queryText,
-        mode,
+        mode: useChatStore.getState().mode,
         model_config_id: selectedModelId || undefined,
       },
       {
         onStatus: (stage) => {
-          setCurrentStage(stage);
+          if (isStaleStream()) return;
+          useChatStore.getState().setCurrentStage(stage);
         },
         onSources: (sources) => {
-          capturedSources = sources;
-          setStreamingSources(sources);
-          setEvidenceChunks(sources);
+          if (isStaleStream()) return;
+          useChatStore.getState().mergeStreamingSources(sources);
         },
         onCitations: (citations) => {
-          capturedCitations = citations;
-          setStreamingCitations(citations);
-          setEvidenceCitations(citations);
+          if (isStaleStream()) return;
+          useChatStore.getState().setStreamingCitations(citations);
         },
         onTokenDelta: (token) => {
-          accumulatedAnswer += token;
-          setStreamingAnswer(accumulatedAnswer);
+          if (isStaleStream()) return;
+          useChatStore.getState().appendStreamingAnswer(token);
         },
         onReasoningDelta: (reasoningToken) => {
-          accumulatedReasoning += reasoningToken;
-          setStreamingReasoning(accumulatedReasoning);
+          if (isStaleStream()) return;
+          useChatStore.getState().appendStreamingReasoning(reasoningToken);
         },
         onDone: (data) => {
-          setIsStreaming(false);
-          setCurrentStage(null);
-
-          const finalAsstTurn: ConversationMessage = {
-            id: `asst-${Date.now()}`,
-            conversation_id: targetConvId,
-            role: 'assistant',
-            content: accumulatedAnswer,
-            citations: capturedCitations,
-            retrieved_chunks: capturedSources,
-            reasoning_trace: accumulatedReasoning
-              ? { reasoning: accumulatedReasoning }
-              : null,
-            latency_ms: data.latency_ms,
-            created_at: new Date().toISOString(),
-          };
-
-          setMessages((prev) => [...prev, finalAsstTurn]);
-          setStreamingAnswer('');
-          setStreamingReasoning('');
-          setStreamingSources([]);
-          setStreamingCitations([]);
+          if (isStaleStream()) return;
+          useChatStore.getState().finalizeStream(targetConvId, data.latency_ms);
           abortStreamRef.current = null;
         },
         onError: (err) => {
+          const isAbort =
+            streamController.signal.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            (typeof err === 'object' &&
+              err !== null &&
+              'name' in err &&
+              (err as { name?: string }).name === 'AbortError');
+          if (isAbort || isStaleStream()) return;
           console.error('SSE Error:', err);
-          setIsStreaming(false);
-          setCurrentStage(null);
-          setErrorBanner('Stream interrupted or backend error occurred.');
+          const store = useChatStore.getState();
+          store.resetStream();
+          store.setErrorBanner('Stream interrupted or backend error occurred.');
           abortStreamRef.current = null;
         },
-      }
+      },
+      streamController.signal
     );
 
-    abortStreamRef.current = abortFn;
+    abortStreamRef.current = () => {
+      if (!streamController.signal.aborted) {
+        streamController.abort();
+      }
+      stopStream();
+    };
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -653,7 +734,7 @@ function ChatWorkspace() {
           {/* Right Action: Evidence Drawer Toggle */}
           <button
             type="button"
-            onClick={() => setEvidenceOpen(!evidenceOpen)}
+            onClick={toggleEvidence}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
               evidenceOpen
                 ? 'border-blue-500 bg-blue-500/15 text-blue-300'
@@ -663,9 +744,9 @@ function ChatWorkspace() {
           >
             <Layers className="h-3.5 w-3.5" />
             <span>Evidence</span>
-            {evidenceChunks.length > 0 && (
+            {evidenceChunkCount > 0 && (
               <span className="font-mono text-[10px] rounded-full bg-blue-500/20 px-1.5 text-blue-400">
-                {evidenceChunks.length}
+                {evidenceChunkCount}
               </span>
             )}
           </button>
@@ -763,7 +844,7 @@ function ChatWorkspace() {
                         <MarkdownAnswer
                           content={msg.content}
                           onCitationClick={(citeIdx) =>
-                            handleCitationClick(
+                            openCitation(
                               citeIdx,
                               msg.retrieved_chunks,
                               msg.citations
@@ -777,12 +858,12 @@ function ChatWorkspace() {
                             <span className="text-[10px] uppercase font-bold text-neutral-500 mr-1">
                               Sources:
                             </span>
-                            {msg.citations.map((c) => (
+                            {msg.citations.map((c, idx) => (
                               <button
-                                key={c.marker}
+                                key={`${msg.id}-${c.marker}-${idx}`}
                                 type="button"
                                 onClick={() =>
-                                  handleCitationClick(
+                                  openCitation(
                                     c.index,
                                     msg.retrieved_chunks,
                                     msg.citations
@@ -858,7 +939,7 @@ function ChatWorkspace() {
                     <MarkdownAnswer
                       content={streamingAnswer}
                       onCitationClick={(citeIdx) =>
-                        handleCitationClick(
+                        openCitation(
                           citeIdx,
                           streamingSources,
                           streamingCitations
@@ -924,14 +1005,7 @@ function ChatWorkspace() {
       </main>
 
       {/* ── RIGHT EVIDENCE DRAWER ──────────────────────────────────────────── */}
-      <EvidencePanel
-        isOpen={evidenceOpen}
-        onClose={() => setEvidenceOpen(false)}
-        chunks={evidenceChunks}
-        citations={evidenceCitations}
-        activeCitationIndex={activeCitationIndex}
-        onSelectCitation={(idx) => setActiveCitationIndex(idx)}
-      />
+      <EvidencePanel />
     </div>
   );
 }

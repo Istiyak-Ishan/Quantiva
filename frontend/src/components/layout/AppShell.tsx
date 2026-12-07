@@ -31,6 +31,7 @@ import {
   getStorageStatus,
   getKnowledgeBases,
   getLLMConfigs,
+  getSystemMode,
   StorageStatus,
   LLMConfig,
 } from '@/lib/api';
@@ -68,6 +69,11 @@ export function AppShell({ children }: AppShellProps) {
 
   // Sidebar collapse state
   const [collapsed, setCollapsed] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(true);
+
+  useEffect(() => {
+    setIsDesktop(isTauriDesktop());
+  }, []);
 
   // Status bar states
   const [isOnline, setIsOnline] = useState(true);
@@ -99,15 +105,15 @@ export function AppShell({ children }: AppShellProps) {
     };
   }, []);
 
-  // Hydrate sidebar state from localStorage
+  // Hydrate sidebar state & optimistic operating mode cache from localStorage
   useEffect(() => {
     try {
       const savedCollapsed = localStorage.getItem('quantiva_sidebar_collapsed');
       if (savedCollapsed !== null) {
         setCollapsed(savedCollapsed === 'true');
       }
-      const savedMode = localStorage.getItem('quantiva_operating_mode') as OperatingMode | null;
-      if (savedMode) {
+      const savedMode = localStorage.getItem('quantiva_operating_mode');
+      if (savedMode === 'fully_local' || savedMode === 'hybrid' || savedMode === 'cloud') {
         setOperatingMode(savedMode);
       }
     } catch {
@@ -129,8 +135,36 @@ export function AppShell({ children }: AppShellProps) {
 
   // Check first-launch onboarding & initial system data
   const loadSystemInfo = useCallback(async () => {
+    let backendOnboardingCompleted: boolean | null = null;
     try {
-      // 1. Fetch Storage Info
+      // 1. Hydrate Operating Mode & onboarding flag from backend as source of truth
+      const modeRes = await getSystemMode();
+      if (
+        modeRes.operating_mode === 'fully_local' ||
+        modeRes.operating_mode === 'hybrid' ||
+        modeRes.operating_mode === 'cloud'
+      ) {
+        setOperatingMode(modeRes.operating_mode);
+        try {
+          localStorage.setItem('quantiva_operating_mode', modeRes.operating_mode);
+        } catch {
+          // Ignore localStorage errors
+        }
+      }
+      backendOnboardingCompleted = Boolean(modeRes.onboarding_completed);
+      if (backendOnboardingCompleted) {
+        try {
+          localStorage.setItem('quantiva_onboarding_completed', 'true');
+        } catch {
+          // Ignore localStorage errors
+        }
+      }
+    } catch {
+      // Non-fatal: retain optimistic localStorage cache if backend not yet ready
+    }
+
+    try {
+      // 2. Fetch Storage Info
       const st = await getStorageStatus();
       setStorage(st);
     } catch {
@@ -138,7 +172,7 @@ export function AppShell({ children }: AppShellProps) {
     }
 
     try {
-      // 2. Fetch Active Default LLM
+      // 3. Fetch Active Default LLM
       const configs = await getLLMConfigs();
       const defaultLLM = configs.find((c: LLMConfig) => c.is_default);
       if (defaultLLM) {
@@ -149,9 +183,9 @@ export function AppShell({ children }: AppShellProps) {
     }
 
     try {
-      // 3. Check if First-Launch Wizard is needed
+      // 4. Check if First-Launch Wizard is needed
       const completed = localStorage.getItem('quantiva_onboarding_completed');
-      if (completed !== 'true') {
+      if (backendOnboardingCompleted !== true && completed !== 'true') {
         const kbs = await getKnowledgeBases();
         if (kbs.length === 0) {
           setShowWizard(true);
@@ -213,7 +247,7 @@ export function AppShell({ children }: AppShellProps) {
                   <div className="flex items-center gap-1.5">
                     <span className="font-bold text-sm text-white tracking-tight leading-none">Quantiva</span>
                     <span className="rounded bg-blue-500/10 px-1 py-0.2 text-[9px] font-semibold text-blue-400 border border-blue-500/20">
-                      DESKTOP
+                      {isDesktop ? 'DESKTOP' : 'WEB'}
                     </span>
                   </div>
                   <span className="text-[10px] text-neutral-400 truncate mt-0.5">Document Intelligence</span>
@@ -410,6 +444,7 @@ export function AppShell({ children }: AppShellProps) {
       {/* ── First-Launch Setup Wizard Modal ───────────────────────────────── */}
       <FirstLaunchWizard
         isOpen={showWizard}
+        initialMode={operatingMode}
         onComplete={() => {
           setShowWizard(false);
           void loadSystemInfo();

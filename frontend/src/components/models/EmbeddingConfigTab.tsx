@@ -33,25 +33,25 @@ interface EmbeddingConfigTabProps {
 }
 
 export const EMBEDDING_PROVIDERS = [
-  { id: 'local_sentence_transformers', name: 'Local Sentence Transformers', isLocal: true, defaultUrl: '' },
+  { id: 'sentence_transformers', name: 'Local Sentence Transformers', isLocal: true, defaultUrl: '' },
   { id: 'ollama', name: 'Ollama Embeddings', isLocal: true, defaultUrl: 'http://127.0.0.1:11434' },
   { id: 'gemini', name: 'Gemini Embeddings', isLocal: false, defaultUrl: '' },
   { id: 'openai', name: 'OpenAI / Compatible API', isLocal: false, defaultUrl: '' },
 ];
 
 export const EMBEDDING_PRESETS = [
-  { name: 'BAAI/bge-small-en-v1.5', provider: 'local_sentence_transformers', dims: 384, label: 'BGE Small (384 dims - Fast & Accurate)' },
-  { name: 'all-MiniLM-L6-v2', provider: 'local_sentence_transformers', dims: 384, label: 'MiniLM-L6-v2 (384 dims - Lightweight Standard)' },
-  { name: 'intfloat/multilingual-e5-base', provider: 'local_sentence_transformers', dims: 768, label: 'Multilingual E5 Base (768 dims)' },
+  { name: 'BAAI/bge-small-en-v1.5', provider: 'sentence_transformers', dims: 384, label: 'BGE Small (384 dims - Fast & Accurate)' },
+  { name: 'all-MiniLM-L6-v2', provider: 'sentence_transformers', dims: 384, label: 'MiniLM-L6-v2 (384 dims - Lightweight Standard)' },
+  { name: 'intfloat/multilingual-e5-base', provider: 'sentence_transformers', dims: 768, label: 'Multilingual E5 Base (768 dims)' },
   { name: 'nomic-embed-text', provider: 'ollama', dims: 768, label: 'Nomic Embed Text (Ollama 768 dims)' },
-  { name: 'text-embedding-004', provider: 'gemini', dims: 768, label: 'Google text-embedding-004 (768 dims)' },
+  { name: 'gemini-embedding-001', provider: 'gemini', dims: 3072, label: 'Google gemini-embedding-001 (3072 dims)' },
   { name: 'text-embedding-3-small', provider: 'openai', dims: 1536, label: 'OpenAI text-embedding-3-small (1536 dims)' },
 ];
 
 export function EmbeddingConfigTab({ configs, onRefresh }: EmbeddingConfigTabProps) {
   // Form State
   const [name, setName] = useState('Local BGE Small');
-  const [providerType, setProviderType] = useState('local_sentence_transformers');
+  const [providerType, setProviderType] = useState('sentence_transformers');
   const [modelName, setModelName] = useState('BAAI/bge-small-en-v1.5');
   const [dimensions, setDimensions] = useState(384);
   const [batchSize, setBatchSize] = useState(32);
@@ -376,7 +376,7 @@ export function EmbeddingConfigTab({ configs, onRefresh }: EmbeddingConfigTabPro
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder={providerType.startsWith('local') ? 'Not required for local models' : 'Enter API Key'}
+                placeholder={providerType === 'sentence_transformers' ? 'Not required for local models' : 'Enter API Key'}
                 className="w-full rounded-xl border border-white/10 bg-neutral-900 pl-3.5 pr-10 py-2 text-xs text-white focus:border-teal-500 focus:outline-none font-mono"
               />
               <button

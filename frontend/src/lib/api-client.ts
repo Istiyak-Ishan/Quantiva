@@ -1,19 +1,29 @@
 /**
  * frontend/src/lib/api-client.ts
  * ─────────────────────────────────────────────────────────────────────────────
- * Centralized Desktop-Aware API Client for Quantiva.
+ * Centralized Runtime-Aware API Client for Quantiva (Tauri 2 Desktop + Web).
  *
  * Supports both:
  * 1. Tauri 2 Desktop Shell:
  *    Retrieves dynamic backend URL and IPC token via Tauri's
- *    `invoke("get_backend_connection_info")`.
- * 2. Browser Dev / Web Mode (`npm run dev`):
- *    Falls back to `process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"`
- *    and `"dev-local-token"`.
+ *    `invoke("get_backend_connection_info")`. Fails closed (throws) if Tauri IPC fails.
+ * 2. Browser Dev / Containerized Web Demo (`window.__TAURI_INTERNALS__` absent):
+ *    Delegates to `resolveWebBackendDefaults()` (`NEXT_PUBLIC_API_URL`, same-origin
+ *    `/api/v1` proxy in Docker web mode, or `http://127.0.0.1:8000` in dev mode).
  *
  * Automatically injects the `X-Quantiva-Token` header on all HTTP requests
  * and SSE streams (`fetchEventSource` / `ReadableStream`).
  */
+
+import {
+  getRuntimePlatform,
+  invokeTauriCommand as invokePlatformTauriCommand,
+  isTauriDesktop,
+  isWebMode,
+  resolveWebBackendDefaults,
+} from './platform';
+
+export { getRuntimePlatform, isTauriDesktop, isWebMode, resolveWebBackendDefaults };
 
 export interface BackendConnectionInfo {
   baseUrl: string;
@@ -46,53 +56,46 @@ export interface DesktopEventSourceLike {
 
 let cachedConnectionInfo: BackendConnectionInfo | null = null;
 let connectionPromise: Promise<BackendConnectionInfo> | null = null;
+let cacheGeneration = 0;
 
 /**
- * Returns true if running inside a Tauri 2 desktop webview.
+ * Invalidates cached backend connection info (used before/after backend restarts).
  */
-export function isTauriDesktop(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export function invalidateConnectionCache(): void {
+  cacheGeneration += 1;
+  cachedConnectionInfo = null;
+  connectionPromise = null;
 }
 
 /**
- * Safely invokes a Tauri IPC command via the internal Tauri runtime bridge.
+ * Compatibility alias for `invalidateConnectionCache`.
+ */
+export const resetConnectionInfoCache = invalidateConnectionCache;
+
+/**
+ * Safely invokes a Tauri IPC command via the platform abstraction bridge.
  */
 export async function invokeTauriCommand<T>(
   command: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
-  if (typeof window !== 'undefined') {
-    const internals = (
-      window as unknown as {
-        __TAURI_INTERNALS__?: {
-          invoke: (cmd: string, args?: Record<string, unknown>) => Promise<T>;
-        };
-      }
-    ).__TAURI_INTERNALS__;
-    if (internals && typeof internals.invoke === 'function') {
-      return await internals.invoke(command, args);
-    }
+  if (command === 'restart_backend') {
+    invalidateConnectionCache();
+  }
 
-    const tauriGlobal = (
-      window as unknown as {
-        __TAURI__?: {
-          core?: {
-            invoke: (cmd: string, args?: Record<string, unknown>) => Promise<T>;
-          };
-        };
-      }
-    ).__TAURI__;
-    if (tauriGlobal?.core && typeof tauriGlobal.core.invoke === 'function') {
-      return await tauriGlobal.core.invoke(command, args);
+  try {
+    return await invokePlatformTauriCommand<T>(command, args);
+  } finally {
+    if (command === 'restart_backend') {
+      invalidateConnectionCache();
     }
   }
-  throw new Error(`Tauri invoke is unavailable in the current environment.`);
 }
 
 /**
  * Retrieves backend connection info (baseUrl and IPC authentication token).
- * In Tauri desktop mode: queries Rust IPC.
- * In dev / web mode: falls back to NEXT_PUBLIC_API_URL and dev-local-token.
+ * In Tauri desktop mode (`window.__TAURI_INTERNALS__` present): queries Rust IPC and throws on failure.
+ * In web/container mode (`window.__TAURI_INTERNALS__` absent): resolves via `resolveWebBackendDefaults()`.
  */
 export async function getBackendConnectionInfo(): Promise<BackendConnectionInfo> {
   if (cachedConnectionInfo) {
@@ -102,47 +105,51 @@ export async function getBackendConnectionInfo(): Promise<BackendConnectionInfo>
     return connectionPromise;
   }
 
-  connectionPromise = (async () => {
+  const gen = cacheGeneration;
+  const pending = (async () => {
+    let resolved: BackendConnectionInfo;
+
     if (isTauriDesktop()) {
+      let info: BackendConnectionInfo;
       try {
-        const info = await invokeTauriCommand<BackendConnectionInfo>(
+        info = await invokeTauriCommand<BackendConnectionInfo>(
           'get_backend_connection_info',
         );
-        cachedConnectionInfo = {
-          baseUrl: info.baseUrl.replace(/\/+$/, ''),
-          ipcToken: info.ipcToken,
-        };
-        return cachedConnectionInfo;
       } catch (err) {
-        console.warn(
-          'Failed to retrieve backend connection info from Tauri shell. Falling back to dev defaults.',
-          err,
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Failed to retrieve backend connection info via Tauri IPC: ${detail}`,
         );
       }
+
+      if (!info?.baseUrl || !info?.ipcToken) {
+        throw new Error(
+          'Tauri desktop shell returned incomplete backend connection info (missing baseUrl or ipcToken).',
+        );
+      }
+
+      resolved = {
+        baseUrl: info.baseUrl.replace(/\/+$/, ''),
+        ipcToken: info.ipcToken,
+      };
+    } else {
+      resolved = resolveWebBackendDefaults();
     }
 
-    const defaultUrl =
-      process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
-    cachedConnectionInfo = {
-      baseUrl: defaultUrl.replace(/\/+$/, ''),
-      ipcToken: process.env.NEXT_PUBLIC_DESKTOP_TOKEN || 'dev-local-token',
-    };
-    return cachedConnectionInfo;
+    if (gen === cacheGeneration) {
+      cachedConnectionInfo = resolved;
+    }
+    return resolved;
   })();
 
+  connectionPromise = pending;
   try {
-    return await connectionPromise;
+    return await pending;
   } finally {
-    connectionPromise = null;
+    if (gen === cacheGeneration && connectionPromise === pending) {
+      connectionPromise = null;
+    }
   }
-}
-
-/**
- * Resets cached connection info (useful if backend restarts or port changes).
- */
-export function resetConnectionInfoCache(): void {
-  cachedConnectionInfo = null;
-  connectionPromise = null;
 }
 
 /**

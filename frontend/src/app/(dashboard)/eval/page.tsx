@@ -391,7 +391,7 @@ export default function EvaluationPage() {
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
               </div>
               <span className="text-2xl font-bold text-white">
-                {genMetrics?.faithfulness_score !== undefined
+                {genMetrics?.faithfulness_score != null
                   ? `${Math.round(genMetrics.faithfulness_score * 100)}%`
                   : 'N/A'}
               </span>
@@ -409,9 +409,9 @@ export default function EvaluationPage() {
                 <Target className="h-4 w-4 text-blue-400" />
               </div>
               <span className="text-2xl font-bold text-white">
-                {genMetrics?.citation_groundedness !== undefined
+                {genMetrics?.citation_groundedness != null
                   ? `${Math.round(genMetrics.citation_groundedness * 100)}%`
-                  : '100%'}
+                  : 'Not Run'}
               </span>
               <p className="text-[11px] text-neutral-500">
                 Citations verified against supporting chunk text
@@ -425,9 +425,9 @@ export default function EvaluationPage() {
                 <Clock className="h-4 w-4 text-teal-400" />
               </div>
               <span className="text-2xl font-bold text-white">
-                {telemetry?.retrieval_latency_ms !== undefined
+                {telemetry?.retrieval_latency_ms != null
                   ? `${telemetry.retrieval_latency_ms.toFixed(1)} ms`
-                  : '18.4 ms'}
+                  : 'N/A'}
               </span>
               <p className="text-[11px] text-neutral-500">
                 Vector similarity + SQLite FTS5 BM25
@@ -441,9 +441,9 @@ export default function EvaluationPage() {
                 <Cpu className="h-4 w-4 text-purple-400" />
               </div>
               <span className="text-2xl font-bold text-white">
-                {telemetry?.peak_rss_mb_delta !== undefined
+                {telemetry?.peak_rss_mb_delta != null
                   ? `+${telemetry.peak_rss_mb_delta.toFixed(1)} MB`
-                  : '+0.0 MB'}
+                  : 'N/A'}
               </span>
               <p className="text-[11px] text-neutral-500">
                 Resident memory delta during execution
@@ -493,23 +493,23 @@ export default function EvaluationPage() {
                           <span>{row.display_name}</span>
                         </td>
                         <td className="py-3.5 font-mono text-neutral-300">
-                          {row['recall@5'] !== undefined
+                          {row['recall@5'] != null
                             ? (row['recall@5'] * 100).toFixed(1) + '%'
                             : '—'}
                         </td>
                         <td className="py-3.5 font-mono text-neutral-300">
-                          {row['precision@5'] !== undefined
+                          {row['precision@5'] != null
                             ? (row['precision@5'] * 100).toFixed(1) + '%'
                             : '—'}
                         </td>
                         <td className="py-3.5 font-mono text-neutral-300">
-                          {row.mrr !== undefined ? row.mrr.toFixed(3) : '—'}
+                          {row.mrr != null ? row.mrr.toFixed(3) : '—'}
                         </td>
                         <td className="py-3.5 font-mono text-purple-300 font-semibold">
-                          {row['ndcg@5'] !== undefined ? row['ndcg@5'].toFixed(3) : '—'}
+                          {row['ndcg@5'] != null ? row['ndcg@5'].toFixed(3) : '—'}
                         </td>
                         <td className="py-3.5 font-mono text-neutral-400">
-                          {row.latency_ms !== undefined ? `${row.latency_ms.toFixed(1)} ms` : '—'}
+                          {row.latency_ms != null ? `${row.latency_ms.toFixed(1)} ms` : '—'}
                         </td>
                         <td className="py-3.5 text-right">
                           {isWinner ? (

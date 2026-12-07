@@ -26,26 +26,81 @@ import {
   testRerankerConnection,
 } from '@/lib/api';
 
+export const RERANKER_PROVIDERS = [
+  {
+    id: 'cross_encoder',
+    name: 'Local Cross-Encoder',
+    description: 'HuggingFace sentence-transformers execution (100% offline on CPU/DirectML)',
+    isLocal: true,
+    defaultModel: 'cross-encoder/ms-marco-MiniLM-L-6-v2',
+    defaultUrl: '',
+    badge: 'Offline',
+  },
+  {
+    id: 'cohere',
+    name: 'Cohere Rerank API',
+    description: 'Managed Cohere Rerank cloud endpoint',
+    isLocal: false,
+    defaultModel: 'rerank-v3.5',
+    defaultUrl: 'https://api.cohere.com/v1',
+    badge: 'Cloud API',
+  },
+  {
+    id: 'jina',
+    name: 'Jina Rerank API',
+    description: 'Managed Jina AI multilingual reranking endpoint',
+    isLocal: false,
+    defaultModel: 'jina-reranker-v2-base-multilingual',
+    defaultUrl: 'https://api.jina.ai/v1',
+    badge: 'Cloud API',
+  },
+  {
+    id: 'openai_compatible',
+    name: 'OpenAI-Compatible API',
+    description: 'vLLM, Infinity, or self-hosted /v1/rerank endpoint',
+    isLocal: false,
+    defaultModel: 'BAAI/bge-reranker-v2-m3',
+    defaultUrl: 'http://127.0.0.1:8000/v1',
+    badge: 'Custom API',
+  },
+];
+
 export const RERANKER_PRESETS = [
   {
     name: 'cross-encoder/ms-marco-MiniLM-L-6-v2',
-    provider: 'local_cross_encoder',
+    provider: 'cross_encoder',
+    baseUrl: '',
     label: 'MS-Marco MiniLM-L-6-v2 (Fastest, CPU-Optimized)',
   },
   {
     name: 'BAAI/bge-reranker-base',
-    provider: 'local_cross_encoder',
+    provider: 'cross_encoder',
+    baseUrl: '',
     label: 'BGE Reranker Base (High Accuracy, Balanced)',
   },
   {
     name: 'BAAI/bge-reranker-large',
-    provider: 'local_cross_encoder',
+    provider: 'cross_encoder',
+    baseUrl: '',
     label: 'BGE Reranker Large (State-of-the-Art, High Precision)',
   },
   {
-    name: 'rerank-english-v3.0',
-    provider: 'custom_rerank_api',
-    label: 'Cohere Rerank English v3 (Cloud API)',
+    name: 'rerank-v3.5',
+    provider: 'cohere',
+    baseUrl: 'https://api.cohere.com/v1',
+    label: 'Cohere Rerank v3.5 (Cloud API)',
+  },
+  {
+    name: 'jina-reranker-v2-base-multilingual',
+    provider: 'jina',
+    baseUrl: 'https://api.jina.ai/v1',
+    label: 'Jina Reranker v2 Multilingual (Cloud API)',
+  },
+  {
+    name: 'BAAI/bge-reranker-v2-m3',
+    provider: 'openai_compatible',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    label: 'BGE Reranker v2-M3 (OpenAI-Compatible / vLLM)',
   },
 ];
 
@@ -55,7 +110,7 @@ export function RerankerConfigTab() {
 
   // Form State
   const [enableReranker, setEnableReranker] = useState(true);
-  const [providerType, setProviderType] = useState('local_cross_encoder');
+  const [providerType, setProviderType] = useState('cross_encoder');
   const [modelName, setModelName] = useState('cross-encoder/ms-marco-MiniLM-L-6-v2');
   const [finalTopK, setFinalTopK] = useState(8);
   const [baseUrl, setBaseUrl] = useState('');
@@ -69,6 +124,8 @@ export function RerankerConfigTab() {
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const isCloudProvider = providerType !== 'cross_encoder';
+
   // Fetch active retrieval configuration
   const loadConfig = async () => {
     setLoadingConfig(true);
@@ -79,6 +136,7 @@ export function RerankerConfigTab() {
       if (cfg.reranker_provider) setProviderType(cfg.reranker_provider);
       if (cfg.reranker_model) setModelName(cfg.reranker_model);
       if (cfg.final_top_k) setFinalTopK(cfg.final_top_k);
+      setBaseUrl(cfg.reranker_base_url || '');
     } catch (err) {
       console.warn('Failed to fetch retrieval settings:', err);
     } finally {
@@ -90,9 +148,17 @@ export function RerankerConfigTab() {
     void loadConfig();
   }, []);
 
+  const handleProviderSelect = (prov: typeof RERANKER_PROVIDERS[0]) => {
+    setProviderType(prov.id);
+    setModelName(prov.defaultModel);
+    setBaseUrl(prov.defaultUrl);
+    setTestResult(null);
+  };
+
   const handlePresetSelect = (preset: typeof RERANKER_PRESETS[0]) => {
     setProviderType(preset.provider);
     setModelName(preset.name);
+    setBaseUrl(preset.baseUrl);
     setTestResult(null);
   };
 
@@ -104,8 +170,8 @@ export function RerankerConfigTab() {
       const res = await testRerankerConnection({
         reranker_provider: providerType,
         reranker_model: modelName.trim(),
-        base_url: baseUrl.trim() || undefined,
-        api_key: apiKey.trim() || undefined,
+        base_url: isCloudProvider ? (baseUrl.trim() || undefined) : undefined,
+        api_key: isCloudProvider ? (apiKey.trim() || undefined) : undefined,
       });
       setTestResult(res);
     } catch (err) {
@@ -127,13 +193,21 @@ export function RerankerConfigTab() {
     setSaveSuccess(null);
     setSaveError(null);
     try {
-      const updated = await updateRetrievalSettings({
+      const trimmedBaseUrl = baseUrl.trim();
+      const trimmedApiKey = apiKey.trim();
+      const payload: Partial<RetrievalConfig> = {
         enable_reranking: enableReranker,
         reranker_provider: providerType,
         reranker_model: modelName.trim(),
+        reranker_base_url: isCloudProvider ? (trimmedBaseUrl || null) : null,
         final_top_k: finalTopK,
-      });
+      };
+      if (isCloudProvider && trimmedApiKey) {
+        payload.reranker_api_key = trimmedApiKey;
+      }
+      const updated = await updateRetrievalSettings(payload);
       setRetrievalConfig(updated);
+      if (trimmedApiKey) setApiKey('');
       setSaveSuccess('Reranker configuration updated and active for all queries!');
       setTimeout(() => setSaveSuccess(null), 3000);
     } catch (err) {
@@ -188,65 +262,48 @@ export function RerankerConfigTab() {
             Reranker Provider
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {/* Local Cross-Encoder */}
-            <button
-              type="button"
-              onClick={() => {
-                setProviderType('local_cross_encoder');
-                setModelName('cross-encoder/ms-marco-MiniLM-L-6-v2');
-                setTestResult(null);
-              }}
-              className={`rounded-xl border p-4 text-left transition-all flex items-center justify-between ${
-                providerType === 'local_cross_encoder'
-                  ? 'border-purple-500 bg-purple-500/10 text-white shadow-sm shadow-purple-500/10'
-                  : 'border-white/10 bg-white/[0.02] text-neutral-400 hover:border-white/20'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-teal-500/10 text-teal-400">
-                  <Server className="h-4 w-4" />
-                </div>
-                <div>
-                  <h4 className="text-xs font-semibold text-white">Local Cross-Encoder</h4>
-                  <p className="text-[11px] text-neutral-400 mt-0.5">
-                    HuggingFace sentence-transformers execution (100% offline on CPU/DirectML)
-                  </p>
-                </div>
-              </div>
-              <span className="rounded bg-teal-500/10 px-2 py-0.5 text-[10px] font-semibold text-teal-300 border border-teal-500/20">
-                Offline
-              </span>
-            </button>
-
-            {/* Custom / Cloud Reranker API */}
-            <button
-              type="button"
-              onClick={() => {
-                setProviderType('custom_rerank_api');
-                setModelName('rerank-english-v3.0');
-                setTestResult(null);
-              }}
-              className={`rounded-xl border p-4 text-left transition-all flex items-center justify-between ${
-                providerType === 'custom_rerank_api'
-                  ? 'border-purple-500 bg-purple-500/10 text-white shadow-sm shadow-purple-500/10'
-                  : 'border-white/10 bg-white/[0.02] text-neutral-400 hover:border-white/20'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-500/10 text-blue-400">
-                  <Cloud className="h-4 w-4" />
-                </div>
-                <div>
-                  <h4 className="text-xs font-semibold text-white">Custom / Cohere API</h4>
-                  <p className="text-[11px] text-neutral-400 mt-0.5">
-                    External Cohere or OpenAI-compatible reranking endpoint
-                  </p>
-                </div>
-              </div>
-              <span className="rounded bg-blue-500/10 px-2 py-0.5 text-[10px] font-semibold text-blue-300 border border-blue-500/20">
-                Cloud API
-              </span>
-            </button>
+            {RERANKER_PROVIDERS.map((prov) => {
+              const selected = providerType === prov.id;
+              return (
+                <button
+                  key={prov.id}
+                  type="button"
+                  onClick={() => handleProviderSelect(prov)}
+                  className={`rounded-xl border p-4 text-left transition-all flex items-center justify-between ${
+                    selected
+                      ? 'border-purple-500 bg-purple-500/10 text-white shadow-sm shadow-purple-500/10'
+                      : 'border-white/10 bg-white/[0.02] text-neutral-400 hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div
+                      className={`flex h-9 w-9 items-center justify-center rounded-lg ${
+                        prov.isLocal
+                          ? 'bg-teal-500/10 text-teal-400'
+                          : 'bg-blue-500/10 text-blue-400'
+                      }`}
+                    >
+                      {prov.isLocal ? <Server className="h-4 w-4" /> : <Cloud className="h-4 w-4" />}
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-semibold text-white">{prov.name}</h4>
+                      <p className="text-[11px] text-neutral-400 mt-0.5">
+                        {prov.description}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`rounded px-2 py-0.5 text-[10px] font-semibold shrink-0 ml-2 ${
+                      prov.isLocal
+                        ? 'bg-teal-500/10 text-teal-300 border border-teal-500/20'
+                        : 'bg-blue-500/10 text-blue-300 border border-blue-500/20'
+                    }`}
+                  >
+                    {prov.badge}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -310,8 +367,8 @@ export function RerankerConfigTab() {
             </span>
           </div>
 
-          {/* Custom API Base URL (if custom API) */}
-          {providerType === 'custom_rerank_api' && (
+          {/* Remote Reranker Base URL */}
+          {isCloudProvider && (
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-neutral-300">Endpoint Base URL</label>
               <input
@@ -324,8 +381,8 @@ export function RerankerConfigTab() {
             </div>
           )}
 
-          {/* Custom API Key (if custom API) */}
-          {providerType === 'custom_rerank_api' && (
+          {/* Remote Reranker API Key */}
+          {isCloudProvider && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-medium text-neutral-300">API Key</label>
@@ -336,7 +393,11 @@ export function RerankerConfigTab() {
                   type={showApiKey ? 'text' : 'password'}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="Enter API Key"
+                  placeholder={
+                    retrievalConfig?.reranker_has_api_key
+                      ? 'Saved in Credential Manager (leave blank to keep)'
+                      : 'Enter API Key'
+                  }
                   className="w-full rounded-xl border border-white/10 bg-neutral-900 pl-3.5 pr-10 py-2 text-xs text-white focus:border-purple-500 focus:outline-none font-mono"
                 />
                 <button

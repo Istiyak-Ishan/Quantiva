@@ -28,6 +28,7 @@ import {
   testEmbeddingConnection,
   createLLMConfig,
   createKnowledgeBase,
+  updateSystemMode,
   SystemHardware,
   OllamaStatus,
   LLMConnectionTestResult,
@@ -38,16 +39,28 @@ export type OperatingMode = 'fully_local' | 'hybrid' | 'cloud';
 
 interface FirstLaunchWizardProps {
   isOpen: boolean;
+  initialMode?: OperatingMode;
   onComplete: () => void;
   onClose?: () => void;
 }
 
-export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWizardProps) {
+export function FirstLaunchWizard({
+  isOpen,
+  initialMode,
+  onComplete,
+  onClose,
+}: FirstLaunchWizardProps) {
   // Step state: 1 = Mode Selection, 2 = Model Config & Test, 3 = Create First KB
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Operating Mode
-  const [mode, setMode] = useState<OperatingMode>('fully_local');
+  const [mode, setMode] = useState<OperatingMode>(initialMode ?? 'fully_local');
+
+  useEffect(() => {
+    if (isOpen && initialMode) {
+      setMode(initialMode);
+    }
+  }, [isOpen, initialMode]);
 
   // Hardware detection
   const [hardwareData, setHardwareData] = useState<SystemHardware | null>(null);
@@ -63,7 +76,7 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
 
   // Cloud model choices
   const [cloudProvider, setCloudProvider] = useState<'gemini' | 'openai'>('gemini');
-  const [cloudModel, setCloudModel] = useState<string>('gemini-1.5-flash');
+  const [cloudModel, setCloudModel] = useState<string>('gemini-3.5-flash-lite');
   const [cloudApiKey, setCloudApiKey] = useState<string>('');
   const [showApiKey, setShowApiKey] = useState(false);
 
@@ -90,13 +103,19 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
         const hw = await getSystemHardware();
         if (active) {
           setHardwareData(hw);
-          // Suggest appropriate model based on recommendation
-          if (hw.recommendation?.tier === 'tier_1_3b') {
-            setSelectedLocalModel('qwen2.5:3b');
-          } else if (hw.recommendation?.tier === 'tier_3_14b') {
-            setSelectedLocalModel('qwen2.5:14b');
+          const tier = hw.recommendation?.tier;
+          const recommendedLlm = hw.recommendation?.llm_models?.[0];
+          if (tier === 'ultra_light') {
+            setSelectedLocalModel(recommendedLlm || 'qwen2.5:1.5b');
+          } else if (tier === 'balanced') {
+            setSelectedLocalModel(recommendedLlm || 'qwen2.5:3b');
+          } else if (tier === 'powerful') {
+            setSelectedLocalModel(recommendedLlm || 'qwen2.5:7b');
+          } else if (tier === 'cloud_api') {
+            setMode('cloud');
+            setSelectedLocalModel('qwen2.5:1.5b');
           } else {
-            setSelectedLocalModel('qwen2.5:7b');
+            setSelectedLocalModel(recommendedLlm || 'qwen2.5:7b');
           }
         }
       } catch (err) {
@@ -177,7 +196,7 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
     setEmbeddingTestResult(null);
     try {
       const res = await testEmbeddingConnection({
-        provider_type: 'local_sentence_transformers',
+        provider_type: 'sentence_transformers',
         model_name: localEmbeddingModel,
       });
       setEmbeddingTestResult(res);
@@ -185,7 +204,7 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
       setEmbeddingTestResult({
         success: false,
         latency_ms: 0,
-        provider: 'local_sentence_transformers',
+        provider: 'sentence_transformers',
         model: localEmbeddingModel,
         error_message: err instanceof Error ? err.message : 'Embedding test failed',
       });
@@ -226,7 +245,11 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
         description: kbDescription.trim() || null,
       });
 
-      // 3. Mark onboarding as complete in localStorage
+      // 3. Persist operating mode & onboarding completion to backend (with localStorage cache)
+      await updateSystemMode({
+        operating_mode: mode,
+        onboarding_completed: true,
+      });
       localStorage.setItem('quantiva_onboarding_completed', 'true');
       localStorage.setItem('quantiva_operating_mode', mode);
 
@@ -312,7 +335,15 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {/* 1. Fully Local */}
                 <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setMode('fully_local')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setMode('fully_local');
+                    }
+                  }}
                   className={`relative cursor-pointer rounded-xl border p-5 transition-all flex flex-col justify-between ${
                     mode === 'fully_local'
                       ? 'border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/10'
@@ -342,7 +373,15 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
 
                 {/* 2. Hybrid Mode */}
                 <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setMode('hybrid')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setMode('hybrid');
+                    }
+                  }}
                   className={`relative cursor-pointer rounded-xl border p-5 transition-all flex flex-col justify-between ${
                     mode === 'hybrid'
                       ? 'border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/10'
@@ -372,7 +411,15 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
 
                 {/* 3. Cloud API Mode */}
                 <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setMode('cloud')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setMode('cloud');
+                    }
+                  }}
                   className={`relative cursor-pointer rounded-xl border p-5 transition-all flex flex-col justify-between ${
                     mode === 'cloud'
                       ? 'border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/10'
@@ -390,7 +437,7 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
                     </div>
                     <h4 className="text-sm font-semibold text-white">Cloud API Mode</h4>
                     <p className="mt-1.5 text-xs text-neutral-400 leading-relaxed">
-                      Powered by Google Gemini 1.5/2.0 or OpenAI GPT-4o. Document chunks are securely stored on your
+                      Powered by Google Gemini or OpenAI GPT-4o. Document chunks are securely stored on your
                       local disk, using cloud LLMs only during prompt answering.
                     </p>
                   </div>
@@ -457,10 +504,18 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
                     <div className="flex flex-col">
                       <span className="text-[10px] uppercase tracking-wider text-neutral-500">Recommended Model</span>
                       <span className="mt-0.5 font-semibold text-teal-400">
-                        {hardwareData.recommendation?.llm_models?.[0] || 'qwen2.5:7b'}
+                        {hardwareData.recommendation?.tier === 'cloud_api'
+                          ? 'Cloud API (Gemini / OpenAI)'
+                          : hardwareData.recommendation?.llm_models?.[0] || 'qwen2.5:7b'}
                       </span>
                       <span className="text-[10px] text-neutral-400">
-                        {hardwareData.recommendation?.tier === 'tier_1_3b' ? '3B Parameters' : '7B Parameters'}
+                        {hardwareData.recommendation?.tier === 'ultra_light'
+                          ? 'Ultra-Light (1.5B Parameters)'
+                          : hardwareData.recommendation?.tier === 'balanced'
+                          ? 'Balanced (3B–7B Parameters)'
+                          : hardwareData.recommendation?.tier === 'powerful'
+                          ? 'Powerful (7B–14B Parameters)'
+                          : 'Cloud API Recommended'}
                       </span>
                     </div>
                   </div>
@@ -551,8 +606,11 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
                         </div>
                       )}
                       <span className="text-[10px] text-neutral-500">
-                        Recommended: <strong className="text-neutral-300">qwen2.5:7b</strong> for 16GB RAM / 8GB VRAM,{' '}
-                        <strong className="text-neutral-300">qwen2.5:3b</strong> for 8GB RAM.
+                        Recommended:{' '}
+                        <strong className="text-neutral-300">
+                          {hardwareData?.recommendation?.llm_models?.[0] || 'qwen2.5:3b'}
+                        </strong>{' '}
+                        (qwen2.5:7b for 16GB+ RAM, qwen2.5:3b for 8–16GB RAM).
                       </span>
                     </div>
 
@@ -667,7 +725,7 @@ export function FirstLaunchWizard({ isOpen, onComplete, onClose }: FirstLaunchWi
                         onChange={(e) => {
                           const p = e.target.value as 'gemini' | 'openai';
                           setCloudProvider(p);
-                          setCloudModel(p === 'gemini' ? 'gemini-1.5-flash' : 'gpt-4o-mini');
+                          setCloudModel(p === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini');
                         }}
                         className="rounded-lg border border-white/10 bg-neutral-900 px-3 py-2 text-xs text-white focus:border-blue-500 focus:outline-none"
                       >

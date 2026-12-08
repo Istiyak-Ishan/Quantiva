@@ -22,6 +22,16 @@ const MAX_START_ATTEMPTS: usize = 5;
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
+const fn backend_binary_name_for_platform(is_windows: bool) -> &'static str {
+    if is_windows {
+        "quantiva-backend.exe"
+    } else {
+        "quantiva-backend"
+    }
+}
+
+pub const BACKEND_BINARY_NAME: &str = backend_binary_name_for_platform(cfg!(windows));
+
 // ── Types & Payloads ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -461,7 +471,6 @@ impl BackendManager {
         }
 
         if let Some(mut child) = state.child.take() {
-            let pid = child.id();
             // Wait up to 1.5 seconds for graceful exit
             let wait_start = Instant::now();
             let mut exited = false;
@@ -477,6 +486,7 @@ impl BackendManager {
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
+                    let pid = child.id();
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
                         .creation_flags(0x08000000)
@@ -523,6 +533,82 @@ pub fn generate_ipc_token() -> String {
     token_bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn exe_dir_sidecar_candidates(exe_dir: &Path, binary_name: &str) -> Vec<PathBuf> {
+    vec![
+        exe_dir.join(binary_name),
+        exe_dir.join("quantiva-backend").join(binary_name),
+        exe_dir
+            .join("resources")
+            .join("quantiva-backend")
+            .join(binary_name),
+        exe_dir.join("bin").join(binary_name),
+        exe_dir.join("resources").join(binary_name),
+        exe_dir
+            .join("..")
+            .join("Resources")
+            .join("quantiva-backend")
+            .join(binary_name),
+        exe_dir.join("..").join("Resources").join(binary_name),
+    ]
+}
+
+fn dev_venv_python_candidates(is_windows: bool) -> Vec<PathBuf> {
+    if is_windows {
+        vec![
+            PathBuf::from(".venv").join("Scripts").join("python.exe"),
+            PathBuf::from("..")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            PathBuf::from("..")
+                .join("..")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            PathBuf::from("..")
+                .join("..")
+                .join("..")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            PathBuf::from("backend")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            PathBuf::from("..")
+                .join("backend")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+        ]
+    } else {
+        vec![
+            PathBuf::from(".venv").join("bin").join("python"),
+            PathBuf::from("..").join(".venv").join("bin").join("python"),
+            PathBuf::from("..")
+                .join("..")
+                .join(".venv")
+                .join("bin")
+                .join("python"),
+            PathBuf::from("..")
+                .join("..")
+                .join("..")
+                .join(".venv")
+                .join("bin")
+                .join("python"),
+            PathBuf::from("backend")
+                .join(".venv")
+                .join("bin")
+                .join("python"),
+            PathBuf::from("..")
+                .join("backend")
+                .join(".venv")
+                .join("bin")
+                .join("python"),
+        ]
+    }
+}
+
 pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
     // 1. Explicit override
     if let Ok(path) = std::env::var("QUANTIVA_BACKEND_PATH") {
@@ -532,20 +618,10 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
         }
     }
 
-    // 2. Next to current executable (installed desktop app or sidecar bundle)
+    // 2. Next to current executable (installed desktop app, macOS .app Resources, or sidecar bundle)
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {
-            let candidates = [
-                exe_dir.join("quantiva-backend.exe"),
-                exe_dir.join("quantiva-backend").join("quantiva-backend.exe"),
-                exe_dir
-                    .join("resources")
-                    .join("quantiva-backend")
-                    .join("quantiva-backend.exe"),
-                exe_dir.join("bin").join("quantiva-backend.exe"),
-                exe_dir.join("resources").join("quantiva-backend.exe"),
-            ];
-            for candidate in candidates {
+            for candidate in exe_dir_sidecar_candidates(exe_dir, BACKEND_BINARY_NAME) {
                 if candidate.exists() {
                     return Ok((candidate, Vec::new()));
                 }
@@ -555,9 +631,21 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
 
     // 3. Dev candidates relative to workspace root
     let dev_candidates = [
-        PathBuf::from("backend/dist/quantiva-backend/quantiva-backend.exe"),
-        PathBuf::from("../backend/dist/quantiva-backend/quantiva-backend.exe"),
-        PathBuf::from("../../backend/dist/quantiva-backend/quantiva-backend.exe"),
+        PathBuf::from("backend")
+            .join("dist")
+            .join("quantiva-backend")
+            .join(BACKEND_BINARY_NAME),
+        PathBuf::from("..")
+            .join("backend")
+            .join("dist")
+            .join("quantiva-backend")
+            .join(BACKEND_BINARY_NAME),
+        PathBuf::from("..")
+            .join("..")
+            .join("backend")
+            .join("dist")
+            .join("quantiva-backend")
+            .join(BACKEND_BINARY_NAME),
     ];
     for candidate in dev_candidates {
         if candidate.exists() {
@@ -567,30 +655,18 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
 
     // 4. Fallback in dev: run project venv python (then system PATH python) + run_desktop_backend.py
     let py_scripts = [
-        PathBuf::from("backend/run_desktop_backend.py"),
-        PathBuf::from("../backend/run_desktop_backend.py"),
-        PathBuf::from("../../backend/run_desktop_backend.py"),
+        PathBuf::from("backend").join("run_desktop_backend.py"),
+        PathBuf::from("..")
+            .join("backend")
+            .join("run_desktop_backend.py"),
+        PathBuf::from("..")
+            .join("..")
+            .join("backend")
+            .join("run_desktop_backend.py"),
     ];
     for script in py_scripts {
         if script.exists() {
-            let venv_candidates = if cfg!(windows) {
-                vec![
-                    PathBuf::from(".venv/Scripts/python.exe"),
-                    PathBuf::from("../.venv/Scripts/python.exe"),
-                    PathBuf::from("../../.venv/Scripts/python.exe"),
-                    PathBuf::from("../../../.venv/Scripts/python.exe"),
-                    PathBuf::from("backend/.venv/Scripts/python.exe"),
-                    PathBuf::from("../backend/.venv/Scripts/python.exe"),
-                ]
-            } else {
-                vec![
-                    PathBuf::from(".venv/bin/python"),
-                    PathBuf::from("../.venv/bin/python"),
-                    PathBuf::from("../../.venv/bin/python"),
-                    PathBuf::from("backend/.venv/bin/python"),
-                ]
-            };
-            let python_bin = venv_candidates
+            let python_bin = dev_venv_python_candidates(cfg!(windows))
                 .into_iter()
                 .find(|candidate| candidate.is_file())
                 .unwrap_or_else(|| {
@@ -600,23 +676,49 @@ pub fn resolve_backend_command() -> Result<(PathBuf, Vec<String>), String> {
         }
     }
 
-    Err("Could not locate quantiva-backend.exe or run_desktop_backend.py".to_string())
+    Err(format!(
+        "Could not locate {} or run_desktop_backend.py",
+        BACKEND_BINARY_NAME
+    ))
 }
 
-pub fn resolve_quantiva_data_dir() -> PathBuf {
-    if let Ok(val) = std::env::var("QUANTIVA_DATA_DIR") {
+fn resolve_quantiva_data_dir_from(
+    quantiva_data_dir: Option<&str>,
+    local_app_data: Option<&str>,
+    platform_local_data_dir: Option<PathBuf>,
+    is_windows: bool,
+) -> PathBuf {
+    if let Some(val) = quantiva_data_dir {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(val) = std::env::var("LOCALAPPDATA") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Quantiva");
+    if is_windows {
+        if let Some(val) = local_app_data {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("Quantiva");
+            }
+        }
+    } else if let Some(dir) = platform_local_data_dir {
+        if !dir.as_os_str().is_empty() {
+            return dir.join("Quantiva");
         }
     }
     PathBuf::from(".").join("data")
+}
+
+pub fn resolve_quantiva_data_dir() -> PathBuf {
+    let quantiva_data_dir = std::env::var("QUANTIVA_DATA_DIR").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let platform_local_data_dir = dirs::data_local_dir();
+    resolve_quantiva_data_dir_from(
+        quantiva_data_dir.as_deref(),
+        local_app_data.as_deref(),
+        platform_local_data_dir,
+        cfg!(windows),
+    )
 }
 
 pub fn resolve_allowed_data_folder(
@@ -686,9 +788,17 @@ pub fn open_data_folder(subfolder: Option<String>) -> Result<(), String> {
             .map_err(|e| format!("Failed to open Windows Explorer: {}", e))?;
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
+            .arg(&canonical_target)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {}", e))?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
             .arg(&canonical_target)
             .spawn()
             .map_err(|e| format!("Failed to open file manager: {}", e))?;
@@ -749,5 +859,117 @@ mod tests {
         ));
         assert!(is_port_bind_collision("OSError: [Errno 98] Address already in use"));
         assert!(!is_port_bind_collision("ImportError: No module named foo"));
+    }
+
+    #[test]
+    fn sidecar_binary_name_and_bundle_candidates() {
+        assert_eq!(backend_binary_name_for_platform(true), "quantiva-backend.exe");
+        assert_eq!(backend_binary_name_for_platform(false), "quantiva-backend");
+        assert_eq!(
+            BACKEND_BINARY_NAME,
+            backend_binary_name_for_platform(cfg!(windows))
+        );
+
+        let macos_exe_dir = PathBuf::from("/Applications/Quantiva.app/Contents/MacOS");
+        let candidates = exe_dir_sidecar_candidates(&macos_exe_dir, "quantiva-backend");
+        assert!(candidates.contains(
+            &macos_exe_dir
+                .join("..")
+                .join("Resources")
+                .join("quantiva-backend")
+                .join("quantiva-backend")
+        ));
+        assert!(candidates.contains(
+            &macos_exe_dir
+                .join("..")
+                .join("Resources")
+                .join("quantiva-backend")
+        ));
+
+        let unix_venvs = dev_venv_python_candidates(false);
+        assert_eq!(unix_venvs.len(), dev_venv_python_candidates(true).len());
+        assert!(unix_venvs.contains(
+            &PathBuf::from("..")
+                .join("..")
+                .join("..")
+                .join(".venv")
+                .join("bin")
+                .join("python")
+        ));
+        assert!(unix_venvs.contains(
+            &PathBuf::from("..")
+                .join("backend")
+                .join(".venv")
+                .join("bin")
+                .join("python")
+        ));
+    }
+
+    #[test]
+    fn quantiva_data_dir_resolution_and_fallbacks() {
+        // Explicit QUANTIVA_DATA_DIR override takes precedence on all platforms.
+        assert_eq!(
+            resolve_quantiva_data_dir_from(
+                Some("  /custom/quantiva-data  "),
+                Some("C:\\Users\\Alice\\AppData\\Local"),
+                Some(PathBuf::from("/home/alice/.local/share")),
+                true,
+            ),
+            PathBuf::from("/custom/quantiva-data")
+        );
+        assert_eq!(
+            resolve_quantiva_data_dir_from(
+                Some("/custom/unix-data"),
+                None,
+                Some(PathBuf::from("/home/alice/.local/share")),
+                false,
+            ),
+            PathBuf::from("/custom/unix-data")
+        );
+
+        // Windows uses LOCALAPPDATA/Quantiva when QUANTIVA_DATA_DIR is unset or blank.
+        assert_eq!(
+            resolve_quantiva_data_dir_from(
+                Some("   "),
+                Some("C:\\Users\\Alice\\AppData\\Local"),
+                Some(PathBuf::from("C:\\Fallback")),
+                true,
+            ),
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Local").join("Quantiva")
+        );
+
+        // macOS/Linux uses dirs::data_local_dir()/Quantiva when QUANTIVA_DATA_DIR is unset.
+        assert_eq!(
+            resolve_quantiva_data_dir_from(
+                None,
+                Some("ignored-on-unix"),
+                Some(PathBuf::from("/Users/alice/Library/Application Support")),
+                false,
+            ),
+            PathBuf::from("/Users/alice/Library/Application Support").join("Quantiva")
+        );
+        assert_eq!(
+            resolve_quantiva_data_dir_from(
+                None,
+                None,
+                Some(PathBuf::from("/home/alice/.local/share")),
+                false,
+            ),
+            PathBuf::from("/home/alice/.local/share").join("Quantiva")
+        );
+
+        // Falls back to ./data when no env var or platform directory is available.
+        assert_eq!(
+            resolve_quantiva_data_dir_from(None, None, None, true),
+            PathBuf::from(".").join("data")
+        );
+        assert_eq!(
+            resolve_quantiva_data_dir_from(None, Some("   "), None, true),
+            PathBuf::from(".").join("data")
+        );
+        assert_eq!(
+            resolve_quantiva_data_dir_from(None, None, None, false),
+            PathBuf::from(".").join("data")
+        );
     }
 }

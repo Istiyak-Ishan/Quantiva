@@ -2,13 +2,14 @@
 """
 backend/quantiva-backend.spec
 ────────────────────────────────────────────────────────────────────────────────
-PyInstaller spec for the Quantiva Desktop Backend (--onedir, Windows).
+PyInstaller spec for the Quantiva Desktop Backend (--onedir, cross-platform).
 
 Usage:
     pyinstaller quantiva-backend.spec
 
 Output:
-    dist/quantiva-backend/quantiva-backend.exe   (Tauri sidecar)
+    dist/quantiva-backend/quantiva-backend.exe   (Windows Tauri sidecar)
+    dist/quantiva-backend/quantiva-backend       (Linux/macOS Tauri sidecar)
 
 Design Notes:
     • --onedir  → instant startup (< 1.5 s) instead of unpacking hundreds of
@@ -98,9 +99,8 @@ hidden_imports = [
     "python_multipart",
     "email.mime.multipart",
 
-    # ── Windows credential store ─────────────────────────────────────────
+    # ── Credential store backends ────────────────────────────────────────
     "keyring.backends",
-    "keyring.backends.Windows",
 
     # ── Pydantic / settings ──────────────────────────────────────────────
     "pydantic",
@@ -142,6 +142,9 @@ hidden_imports = [
     "multiprocessing",
     "multiprocessing.freeze_support",
 ]
+
+if sys.platform == "win32":
+    hidden_imports.append("keyring.backends.Windows")
 
 # Collect all submodules of packages that rely heavily on lazy/plugin loading.
 for pkg in [
@@ -220,11 +223,12 @@ for pkg_name in ["onnxruntime"]:
 app_tree = Tree(str(APP_DIR), prefix="app", excludes=["*.pyc", "__pycache__"])
 
 # Bundle portable Tesseract OCR directory if provisioned at build time.
+_TESSERACT_BIN = "tesseract.exe" if sys.platform == "win32" else "tesseract"
 for tesseract_candidate in (
     BACKEND_DIR / "vendor" / "tesseract",
     APP_DIR / "ingestion" / "vendor" / "tesseract",
 ):
-    if tesseract_candidate.is_dir() and (tesseract_candidate / "tesseract.exe").is_file():
+    if tesseract_candidate.is_dir() and (tesseract_candidate / _TESSERACT_BIN).is_file():
         datas += [(str(tesseract_candidate), "tesseract")]
         break
 
@@ -357,6 +361,8 @@ pyz = PYZ(a.pure, a.zipped_data)
 
 _ICON_PATH = BACKEND_DIR.parent / "src-tauri" / "icons" / "icon.ico"
 _VERSION_FILE = BACKEND_DIR / "version_info.txt"
+_EXE_ICON = str(_ICON_PATH) if sys.platform == "win32" and _ICON_PATH.exists() else None
+_EXE_VERSION = str(_VERSION_FILE) if sys.platform == "win32" and _VERSION_FILE.exists() else None
 
 exe = EXE(
     pyz,
@@ -374,8 +380,8 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(_ICON_PATH) if _ICON_PATH.exists() else None,
-    version=str(_VERSION_FILE) if _VERSION_FILE.exists() else None,
+    icon=_EXE_ICON,
+    version=_EXE_VERSION,
 )
 
 

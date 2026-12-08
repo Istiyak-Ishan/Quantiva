@@ -1,0 +1,3 @@
+# Standardized RAGAS LLM-as-a-Judge Evaluation Dependencies
+ragas==0.4.4
+datasets==5.2.0

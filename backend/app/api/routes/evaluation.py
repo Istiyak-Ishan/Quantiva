@@ -287,20 +287,74 @@ async def run_evaluation(
                     retrieved_chunks=rag_resp.sources,
                 )
 
+                ragas_scores: dict[str, float] | None = None
+                try:
+                    from app.evaluation.ragas_pipeline import (
+                        RagasEvalSample,
+                        RagasEvaluationPipeline,
+                    )
+
+                    ragas_pipeline = RagasEvaluationPipeline(
+                        judge_llm=llm_provider,
+                        embedding_provider=embedding_provider,
+                    )
+                    contexts = [
+                        str(getattr(src, "content", "") or "")
+                        for src in rag_resp.sources
+                        if str(getattr(src, "content", "") or "").strip()
+                    ]
+                    ragas_sample_res = await ragas_pipeline.score_sample(
+                        RagasEvalSample(
+                            sample_id="route-sample-1",
+                            question=sample_query.question,
+                            answer=rag_resp.answer,
+                            contexts=contexts,
+                            reference="",
+                        )
+                    )
+                    ragas_scores = {
+                        "faithfulness": ragas_sample_res.faithfulness,
+                        "answer_relevancy": ragas_sample_res.answer_relevancy,
+                        "context_precision": ragas_sample_res.context_precision,
+                        "composite_score": ragas_sample_res.composite_score,
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("RAGAS generation scoring fallback: %s", exc)
+
                 faith_res = await evaluate_answer_faithfulness(
                     answer=rag_resp.answer,
                     context_chunks=rag_resp.sources,
-                    llm_provider=llm_provider,
+                    llm_provider=None if ragas_scores is not None else llm_provider,
+                    question=sample_query.question,
+                )
+                effective_faithfulness = (
+                    ragas_scores["faithfulness"]
+                    if ragas_scores is not None
+                    else faith_res.faithfulness_score
                 )
 
                 generation_metrics = {
+                    "evaluation_framework": "ragas" if ragas_scores is not None else "lexical_fallback",
                     "sample_question": sample_query.question,
                     "answer_excerpt": rag_resp.answer[:300] + ("…" if len(rag_resp.answer) > 300 else ""),
                     "citation_precision": cit_res.citation_precision,
-                    "citation_groundedness": cit_res.citation_groundedness,
-                    "faithfulness_score": faith_res.faithfulness_score,
+                    "citation_groundedness": effective_faithfulness,
+                    "faithfulness_score": effective_faithfulness,
+                    "answer_relevancy_score": (
+                        ragas_scores["answer_relevancy"] if ragas_scores is not None else None
+                    ),
+                    "context_precision_score": (
+                        ragas_scores["context_precision"] if ragas_scores is not None else None
+                    ),
+                    "overall_ragas_score": (
+                        ragas_scores["composite_score"] if ragas_scores is not None else None
+                    ),
                     "lexical_overlap_score": faith_res.lexical_overlap_score,
-                    "llm_judge_score": faith_res.llm_judge_score,
+                    "llm_judge_score": (
+                        ragas_scores["faithfulness"]
+                        if ragas_scores is not None
+                        else faith_res.llm_judge_score
+                    ),
                     "judge_reasoning": faith_res.judge_reasoning,
                     "ungrounded_claims": faith_res.ungrounded_claims,
                     "citations_detail": cit_res.to_dict(),

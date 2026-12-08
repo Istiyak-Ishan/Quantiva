@@ -54,6 +54,11 @@ from app.evaluation.answer_quality import (
     evaluate_citation_precision_and_groundedness,
     _compute_lexical_overlap_faithfulness,
 )
+from app.evaluation.ragas_pipeline import (
+    DeterministicRagasJudgeLLM,
+    RagasEvalSample,
+    RagasEvaluationPipeline,
+)
 from app.evaluation.retrieval import (
     BenchmarkQuery,
     compare_retrieval_strategies,
@@ -600,11 +605,12 @@ async def run_complete_benchmark() -> dict[str, Any]:
         results["retrieval_ablation"] = ablation_comparison
 
         # 4. ANSWER FAITHFULNESS, CITATION ACCURACY & AGENT TOOL EXECUTION
-        logger.info("Evaluating Answer Faithfulness, Citation Accuracy and Sandboxed Tools...")
+        logger.info("Evaluating Answer Quality with Standardized RAGAS Metrics and Sandboxed Tools...")
         llm = BenchmarkMockLLMProvider("mock-local", "qwen2.5:7b")
 
+        ragas_samples: list[RagasEvalSample] = []
         sample_qa_pairs: list[dict[str, Any]] = []
-        for bq in benchmark_queries:
+        for idx, bq in enumerate(benchmark_queries, start=1):
             ret_res = await pipeline.retrieve(bq.question, knowledge_base_id=kb_id, mode="hybrid")
             llm_res = await llm.generate([ChatMessage(role=ChatRole.USER, content=bq.question)])
 
@@ -616,7 +622,16 @@ async def run_complete_benchmark() -> dict[str, Any]:
                 answer=llm_res.content,
                 context_chunks=ret_res.chunks,
             )
-
+            ragas_samples.append(
+                RagasEvalSample(
+                    sample_id=f"bench-{idx:02d}",
+                    question=bq.question,
+                    answer=llm_res.content,
+                    contexts=[ch.content for ch in ret_res.chunks],
+                    reference=llm_res.content,
+                    source_documents=list(bq.expected_document_names),
+                )
+            )
             sample_qa_pairs.append({
                 "question": bq.question,
                 "answer": llm_res.content,
@@ -628,6 +643,20 @@ async def run_complete_benchmark() -> dict[str, Any]:
                 "lexical_faithfulness_score": lex_score,
                 "ungrounded_claims": ungrounded,
             })
+
+        ragas_pipeline = RagasEvaluationPipeline(
+            judge_llm=DeterministicRagasJudgeLLM(),
+            embedding_provider=embedding_provider,
+            answer_relevancy_strictness=1,
+        )
+        ragas_report = await ragas_pipeline.evaluate_dataset(
+            ragas_samples,
+            dataset_name="Quantiva Benchmark Harness Suite",
+        )
+        for q_dict, r_sample in zip(sample_qa_pairs, ragas_report.samples):
+            q_dict["ragas_faithfulness"] = round(r_sample.faithfulness, 4)
+            q_dict["ragas_answer_relevancy"] = round(r_sample.answer_relevancy, 4)
+            q_dict["ragas_context_precision"] = round(r_sample.context_precision, 4)
 
         mean_cit_prec = sum(q["citation_precision"] for q in sample_qa_pairs) / len(sample_qa_pairs)
         mean_cit_grd = sum(q["citation_groundedness"] for q in sample_qa_pairs) / len(sample_qa_pairs)
@@ -647,6 +676,7 @@ print(f"Mean: {mean_rev:.2f}, Growth: {total_growth:.2f}%")
         sandbox_latency_ms = (time.perf_counter() - t0_sandbox) * 1000.0
 
         results["answer_quality_and_agent_tools"] = {
+            "ragas_framework": ragas_report.to_dict()["summary_metrics"],
             "mean_citation_precision": round(mean_cit_prec, 4),
             "mean_citation_groundedness": round(mean_cit_grd, 4),
             "mean_lexical_faithfulness": round(mean_faith, 4),

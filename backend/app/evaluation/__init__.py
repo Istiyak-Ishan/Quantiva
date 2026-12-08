@@ -27,13 +27,33 @@ from app.evaluation.retrieval import (
     recall_at_k,
 )
 
+try:
+    from app.evaluation.ragas_pipeline import (
+        DeterministicRagasJudgeLLM,
+        QuantivaRagasEmbedding,
+        QuantivaRagasLLM,
+        RagasEvalSample,
+        RagasEvaluationPipeline,
+        RagasEvaluationReport,
+        RagasSampleResult,
+    )
+except ImportError:  # pragma: no cover - optional when ragas is excluded from frozen runtime
+    pass
+
 __all__ = [
     "BenchmarkQuery",
     "CitationEvaluationDetail",
     "CitationEvaluationResult",
+    "DeterministicRagasJudgeLLM",
     "FaithfulnessResult",
     "PerformanceTelemetry",
+    "QuantivaRagasEmbedding",
+    "QuantivaRagasLLM",
     "QueryEvaluationDetail",
+    "RagasEvalSample",
+    "RagasEvaluationPipeline",
+    "RagasEvaluationReport",
+    "RagasSampleResult",
     "RetrievalStrategy",
     "StrategyEvaluationResult",
     "TelemetryTracker",

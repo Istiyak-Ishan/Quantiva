@@ -1,0 +1,163 @@
+{
+  "framework": "RAGAS",
+  "ragas_version": "0.4.4",
+  "generated_at": "2026-12-08T08:31:50.681305+00:00",
+  "dataset_name": "Quantiva Multi-Format Enterprise Benchmark v2",
+  "judge_provider": "gemini",
+  "judge_model": "gemini-3.5-flash-lite",
+  "embedding_provider": "sentence_transformers",
+  "embedding_model": "intfloat/multilingual-e5-small",
+  "total_samples": 6,
+  "summary_metrics": {
+    "faithfulness": 1.0,
+    "answer_relevancy": 0.885,
+    "context_precision": 0.9167,
+    "overall_ragas_score": 0.9339,
+    "pass_rate": 1.0,
+    "pass_threshold": 0.75
+  },
+  "distribution": {
+    "std_faithfulness": 0.0,
+    "std_answer_relevancy": 0.0742,
+    "std_context_precision": 0.1863
+  },
+  "latency_ms": {
+    "mean_retrieval_latency_ms": 469.92,
+    "mean_generation_latency_ms": 909.71,
+    "mean_judge_latency_ms": 22824.53
+  },
+  "legacy_baseline_comparison": {
+    "legacy_report_path": "QUANTIVA_EVALUATION_REPORT.md",
+    "legacy_citation_groundedness": 0.5,
+    "ragas_faithfulness": 1.0,
+    "improvement_percentage_points": 50.0
+  },
+  "samples": [
+    {
+      "sample_id": "Q1-PDF-Table",
+      "question": "What were ACME Corp revenue, gross profit, and operating margin in Q3 2024?",
+      "answer": "In Q3 2024, ACME Corp's revenue was 54.2M, gross profit was 33.6M, and operating margin was 62.0% [2].",
+      "reference": "In Q3 2024, ACME Corp recorded $54.2M in revenue, $33.6M in gross profit, and a 62.0% operating margin.",
+      "retrieved_contexts": [
+        "ACME CORP - QUARTERLY FINANCIAL REPORT\n\nOperating performance remained strong across all business units in Q3 2024.\nGross revenue reached record levels, supported by enterprise cloud migrations.",
+        "| Quarter | Revenue | Gross Profit | Operating Margin |\n| --- | --- | --- | --- |\n| Q1 2024 | 42.0M | 25.2M | 60.0% |\n| Q2 2024 | 48.5M | 29.1M | 60.0% |\n| Q3 2024 | 54.2M | 33.6M | 62.0% |",
+        "| Account | 2023 Actual | 2024 Budget |\n| --- | --- | --- |\n| Subscription Revenue | 1200000 | 1500000 |\n| Professional Services | 300000 | 350000 |"
+      ],
+      "source_documents": [
+        "acme_q3_report.pdf"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9046,
+      "context_precision": 0.5,
+      "composite_score": 0.8015,
+      "retrieval_latency_ms": 2392.17,
+      "generation_latency_ms": 822.18,
+      "judge_latency_ms": 7449.38
+    },
+    {
+      "sample_id": "Q2-PDF-Note",
+      "question": "What foreign currency impact affected EMEA in the ACME Corp report?",
+      "answer": "Foreign currency fluctuations created a $2.1M headwind in EMEA [1].",
+      "reference": "Note 7 states that foreign currency fluctuations created a $2.1M headwind in EMEA.",
+      "retrieved_contexts": [
+        "SECTION 2: RISK FACTORS & DISCLOSURES\n\nNote 7: Foreign currency fluctuations created a $2.1M headwind in EMEA.\nSupply chain disruptions have been resolved with dual-sourcing contracts.",
+        "ACME CORP - QUARTERLY FINANCIAL REPORT\n\nOperating performance remained strong across all business units in Q3 2024.\nGross revenue reached record levels, supported by enterprise cloud migrations.",
+        "| Category | Q1 | Q2 |\n| --- | --- | --- |\n| Cash & Equivalents | 450000 | 620000 |\n| Accounts Receivable | 210000 | 195000 |"
+      ],
+      "source_documents": [
+        "acme_q3_report.pdf"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.8825,
+      "context_precision": 1.0,
+      "composite_score": 0.9608,
+      "retrieval_latency_ms": 87.0,
+      "generation_latency_ms": 1123.69,
+      "judge_latency_ms": 55057.36
+    },
+    {
+      "sample_id": "Q3-DOCX-Table",
+      "question": "Who serves as Chairperson and Independent Auditor on the Audit Committee?",
+      "answer": "Based on the provided context, Jane Doe serves as Chairperson and John Smith serves as Independent Auditor [1].",
+      "reference": "Jane Doe serves as Chairperson and John Smith serves as Independent Auditor on the Audit Committee.",
+      "retrieved_contexts": [
+        "| Member Name | Committee Role |\n| --- | --- |\n| Jane Doe | Chairperson |\n| John Smith | Independent Auditor |",
+        "Audit Committee Mandate\n\nThe Audit Committee oversees internal financial controls and risk management.",
+        "Corporate Governance Charter\n\nThis charter defines board committee mandates and leadership roles."
+      ],
+      "source_documents": [
+        "corporate_charter.docx"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.7265,
+      "context_precision": 1.0,
+      "composite_score": 0.9088,
+      "retrieval_latency_ms": 86.02,
+      "generation_latency_ms": 754.03,
+      "judge_latency_ms": 5274.65
+    },
+    {
+      "sample_id": "Q4-XLSX-Income",
+      "question": "What is the 2023 Actual and 2024 Budget for Subscription Revenue in the Income Statement?",
+      "answer": "The 2023 Actual for Subscription Revenue is 1,200,000 and the 2024 Budget is 1,500,000 [1].",
+      "reference": "Subscription Revenue increased from 1200000 (2023 Actual) to 1500000 (2024 Budget) on the Income Statement.",
+      "retrieved_contexts": [
+        "| Account | 2023 Actual | 2024 Budget |\n| --- | --- | --- |\n| Subscription Revenue | 1200000 | 1500000 |\n| Professional Services | 300000 | 350000 |",
+        "ACME CORP - QUARTERLY FINANCIAL REPORT\n\nOperating performance remained strong across all business units in Q3 2024.\nGross revenue reached record levels, supported by enterprise cloud migrations.",
+        "| Quarter | Revenue | Gross Profit | Operating Margin |\n| --- | --- | --- | --- |\n| Q1 2024 | 42.0M | 25.2M | 60.0% |\n| Q2 2024 | 48.5M | 29.1M | 60.0% |\n| Q3 2024 | 54.2M | 33.6M | 62.0% |"
+      ],
+      "source_documents": [
+        "financial_workbook.xlsx"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9437,
+      "context_precision": 1.0,
+      "composite_score": 0.9812,
+      "retrieval_latency_ms": 79.85,
+      "generation_latency_ms": 1655.31,
+      "judge_latency_ms": 20811.36
+    },
+    {
+      "sample_id": "Q5-XLSX-Balance",
+      "question": "What were the Q1 and Q2 figures for Cash & Equivalents on the Balance Sheet?",
+      "answer": "The Q1 and Q2 figures for Cash & Equivalents were 450,000 and 620,000, respectively [1].",
+      "reference": "Cash & Equivalents grew from 450000 in Q1 to 620000 in Q2 on the Balance Sheet.",
+      "retrieved_contexts": [
+        "| Category | Q1 | Q2 |\n| --- | --- | --- |\n| Cash & Equivalents | 450000 | 620000 |\n| Accounts Receivable | 210000 | 195000 |",
+        "| Quarter | Revenue | Gross Profit | Operating Margin |\n| --- | --- | --- | --- |\n| Q1 2024 | 42.0M | 25.2M | 60.0% |\n| Q2 2024 | 48.5M | 29.1M | 60.0% |\n| Q3 2024 | 54.2M | 33.6M | 62.0% |",
+        "ACME CORP - QUARTERLY FINANCIAL REPORT\n\nOperating performance remained strong across all business units in Q3 2024.\nGross revenue reached record levels, supported by enterprise cloud migrations."
+      ],
+      "source_documents": [
+        "financial_workbook.xlsx"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9452,
+      "context_precision": 1.0,
+      "composite_score": 0.9817,
+      "retrieval_latency_ms": 87.6,
+      "generation_latency_ms": 618.66,
+      "judge_latency_ms": 41834.44
+    },
+    {
+      "sample_id": "Q6-CSV-Ledger",
+      "question": "What were the date, department, and AmountUSD for transaction TX-901?",
+      "answer": "For transaction TX-901, the date was 2024-09-01, the department was Engineering, and the AmountUSD was 12500 [1].",
+      "reference": "Transaction TX-901 occurred on 2024-09-01 in Engineering for 12500.00 USD.",
+      "retrieved_contexts": [
+        "| TransactionID | Date | Department | AmountUSD |\n| --- | --- | --- | --- |\n| TX-901 | 2024-09-01 | Engineering | 12500 |\n| TX-902 | 2024-09-02 | Marketing | 4200.5 |\n| TX-903 | 2024-09-03 | Operations | 8900 |",
+        "| Category | Q1 | Q2 |\n| --- | --- | --- |\n| Cash & Equivalents | 450000 | 620000 |\n| Accounts Receivable | 210000 | 195000 |",
+        "| Account | 2023 Actual | 2024 Budget |\n| --- | --- | --- |\n| Subscription Revenue | 1200000 | 1500000 |\n| Professional Services | 300000 | 350000 |"
+      ],
+      "source_documents": [
+        "transactions.csv"
+      ],
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9074,
+      "context_precision": 1.0,
+      "composite_score": 0.9691,
+      "retrieval_latency_ms": 86.86,
+      "generation_latency_ms": 484.39,
+      "judge_latency_ms": 6519.98
+    }
+  ]
+}

@@ -4,11 +4,14 @@ backend/app/evaluation/answer_quality.py
 RAG Answer Quality Evaluation & Performance Telemetry (Prompt P8.1).
 
 Measures:
-  • Citation Precision & Groundedness:
+  • Structural Citation Index Integrity:
       Verifies that each citation [n] resolves to a valid retrieved chunk
-      and that the chunk supports the cited facts/numbers.
+      (semantic groundedness & faithfulness are delegated to RAGAS in
+      ``app.evaluation.ragas_pipeline``).
   • Answer Faithfulness:
-      Deterministic lexical/claim overlap + optional LLM-as-a-Judge scoring.
+      Standardized RAGAS ``Faithfulness`` LLM-as-a-Judge evaluation when an
+      ``LLMProvider`` is supplied (with deterministic overlap fallback when
+      offline or running without ``ragas`` installed).
   • Performance Telemetry:
       Retrieval latency, reranking latency, TTFT, total generation latency,
       ingestion throughput (pages/sec, chunks/sec), and peak RSS memory delta.
@@ -17,7 +20,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
-import json
 import logging
 import os
 import re
@@ -27,7 +29,6 @@ from typing import Any
 import psutil
 
 from app.providers.interfaces.llm import LLMProvider
-from app.providers.interfaces.types import ChatMessage, ChatRole, GenerationConfig
 from app.retrieval.types import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -202,11 +203,12 @@ def evaluate_citation_precision_and_groundedness(
             clause_to_evaluate = local_clause if len(local_clause) > 10 else sentence
 
             words = set(re.findall(r'\b[a-zA-Z0-9_]{3,}\b', clause_to_evaluate.lower()))
-            numbers = set(re.findall(r'\b\d+(?:\.\d+)?%?\b', clause_to_evaluate))
+            raw_numbers = re.findall(r'\b\d[\d,]*(?:\.\d+)?%?\b', clause_to_evaluate)
+            numbers = {n.replace(',', '') for n in raw_numbers}
 
             # Target chunk (0-indexed)
             target_chunk = retrieved_chunks[idx - 1]
-            chunk_text = _extract_chunk_text(target_chunk).lower()
+            chunk_text = re.sub(r'(?<=\d),(?=\d)', '', _extract_chunk_text(target_chunk).lower())
 
             # Check number grounding (numbers in clause should ideally appear in chunk)
             nums_present = [num for num in numbers if num in chunk_text]
@@ -338,11 +340,10 @@ async def evaluate_answer_faithfulness(
     answer: str,
     context_chunks: Sequence[RetrievedChunk | dict[str, Any] | str],
     llm_provider: LLMProvider | None = None,
+    question: str = "Verify factual consistency with the retrieved context.",
 ) -> FaithfulnessResult:
-    """
-    Measures faithfulness using:
-      1. Deterministic lexical/numerical claim overlap.
-      2. Optional LLM-as-a-Judge scoring (0.0 to 1.0) using the active LLM.
+    """Measure answer faithfulness via standardized RAGAS ``Faithfulness`` when an
+    ``LLMProvider`` is provided, falling back to deterministic overlap offline.
     """
     lexical_score, ungrounded_claims = _compute_lexical_overlap_faithfulness(
         answer, context_chunks
@@ -352,48 +353,37 @@ async def evaluate_answer_faithfulness(
     judge_reasoning: str | None = None
 
     if llm_provider is not None and answer.strip():
-        context_excerpt = "\n\n".join(
-            f"[Chunk {i+1}]: {_extract_chunk_text(c)}"
-            for i, c in enumerate(context_chunks[:5])
-        )
+        contexts = [
+            _extract_chunk_text(c)
+            for c in context_chunks
+            if _extract_chunk_text(c).strip()
+        ]
+        if contexts:
+            try:
+                from ragas.metrics.collections import Faithfulness as RagasFaithfulness
+                from app.evaluation.ragas_pipeline import QuantivaRagasLLM
 
-        judge_prompt = (
-            "You are an impartial RAG evaluation judge. Evaluate whether the provided Answer is "
-            "completely faithful to and supported by the Context.\n\n"
-            f"--- CONTEXT ---\n{context_excerpt}\n\n"
-            f"--- ANSWER ---\n{answer}\n\n"
-            "Evaluate:\n"
-            "1. Does the answer contain any hallucinations or ungrounded claims not supported by the context?\n"
-            "2. Score faithfulness strictly from 0.0 (completely fabricated) to 1.0 (completely grounded).\n\n"
-            "Respond ONLY with a JSON object in this exact schema:\n"
-            '{"score": <float between 0.0 and 1.0>, "reasoning": "<concise explanation>", "ungrounded_claims": ["claim1", ...]}'
-        )
+                ragas_llm = QuantivaRagasLLM(llm_provider)
+                metric = RagasFaithfulness(llm=ragas_llm)
+                metric_res = await metric.ascore(
+                    user_input=question,
+                    response=answer,
+                    retrieved_contexts=contexts,
+                )
+                llm_judge_score = max(0.0, min(1.0, float(metric_res.value)))
+                judge_reasoning = (
+                    f"Evaluated with RAGAS Faithfulness ({llm_provider.provider_name()}/"
+                    f"{llm_provider.model_name()}): {llm_judge_score:.4f}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "RAGAS Faithfulness judge failed, using lexical overlap fallback: %s",
+                    exc,
+                )
 
-        try:
-            response = await llm_provider.generate(
-                messages=[ChatMessage(role=ChatRole.USER, content=judge_prompt)],
-                config=GenerationConfig(temperature=0.0, max_tokens=512),
-            )
-            raw_text = response.content.strip()
-            # Clean json fences if present
-            cleaned = re.sub(r'^```(?:json)?\s*', '', raw_text, flags=re.MULTILINE)
-            cleaned = re.sub(r'```$', '', cleaned, flags=re.MULTILINE).strip()
-
-            parsed = json.loads(cleaned)
-            score_val = float(parsed.get("score", 0.0))
-            llm_judge_score = max(0.0, min(1.0, score_val))
-            judge_reasoning = str(parsed.get("reasoning", ""))
-            judge_ungrounded = parsed.get("ungrounded_claims", [])
-            if isinstance(judge_ungrounded, list) and judge_ungrounded:
-                ungrounded_claims = [str(c) for c in judge_ungrounded]
-        except Exception as exc:
-            logger.warning("LLM-as-a-judge evaluation failed, using lexical overlap: %s", exc)
-
-    # Composite faithfulness score
-    if llm_judge_score is not None:
-        final_faithfulness = (0.7 * llm_judge_score) + (0.3 * lexical_score)
-    else:
-        final_faithfulness = lexical_score
+    final_faithfulness = (
+        llm_judge_score if llm_judge_score is not None else lexical_score
+    )
 
     return FaithfulnessResult(
         faithfulness_score=final_faithfulness,

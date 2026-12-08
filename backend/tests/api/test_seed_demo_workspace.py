@@ -86,6 +86,7 @@ async def desktop_seed_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     reset_knowledge_base_service()
     reset_application_context()
+    VectorStoreManager().close()
 
     engine = rebind_database(tmp_path)
     init_local_db(engine)
@@ -128,19 +129,20 @@ async def desktop_seed_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     offline_embedding = DeterministicOfflineEmbedding()
 
-    with patch.object(
-        app_ctx.provider_registry,
-        "get_knowledge_base_embedding_provider",
-        return_value=offline_embedding,
-    ):
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            yield ac
-
-    reset_knowledge_base_service()
-    reset_application_context()
-    vec_manager.close()
-    rebind_database(prev_data_dir)
+    try:
+        with patch.object(
+            app_ctx.provider_registry,
+            "get_knowledge_base_embedding_provider",
+            return_value=offline_embedding,
+        ):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                yield ac
+    finally:
+        reset_knowledge_base_service()
+        reset_application_context()
+        vec_manager.close()
+        rebind_database(prev_data_dir)
 
 
 @pytest.mark.asyncio

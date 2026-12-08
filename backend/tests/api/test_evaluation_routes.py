@@ -26,8 +26,8 @@ from app.storage.models import (
 
 
 @pytest.fixture(autouse=True)
-def setup_eval_db(tmp_path):
-    settings.QUANTIVA_DATA_DIR = str(tmp_path)
+def setup_eval_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "QUANTIVA_DATA_DIR", tmp_path)
     initialize_database(local_db_engine)
     yield
 

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   MessageSquare,
   Database,
@@ -22,6 +23,7 @@ import {
   AlertTriangle,
   Play,
   RotateCw,
+  X,
 } from 'lucide-react';
 import {
   getKnowledgeBases,
@@ -33,6 +35,8 @@ import {
   getSessions,
   getProcessingJobs,
   normalizeDocumentStatus,
+  seedDemoKnowledgeBase,
+  errorMessage,
   KnowledgeBaseItem,
   DocumentItem,
   StorageStatus,
@@ -52,6 +56,7 @@ interface SessionItem {
 }
 
 export default function DashboardPage() {
+  const router = useRouter();
   const [kbs, setKbs] = useState<KnowledgeBaseItem[]>([]);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [storage, setStorage] = useState<StorageStatus | null>(null);
@@ -64,6 +69,12 @@ export default function DashboardPage() {
 
   // Modal State
   const [showCreateKbModal, setShowCreateKbModal] = useState(false);
+
+  // Sample Enterprise Workspace Seeder State
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [autoOpenChat, setAutoOpenChat] = useState(true);
+  const [seededKbResult, setSeededKbResult] = useState<{ id: string; name: string } | null>(null);
+  const [seedError, setSeedError] = useState<string | null>(null);
 
   const loadDashboardData = useCallback(async () => {
     try {
@@ -124,6 +135,23 @@ export default function DashboardPage() {
     }
   };
 
+  const handleSeedDemo = async () => {
+    setSeedingDemo(true);
+    setSeedError(null);
+    try {
+      const res = await seedDemoKnowledgeBase();
+      await loadDashboardData();
+      setSeededKbResult({ id: res.id, name: res.name });
+      if (autoOpenChat) {
+        router.push(`/chat/?kbId=${encodeURIComponent(res.id)}`);
+      }
+    } catch (err) {
+      setSeedError(errorMessage(err));
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
+
   const formatBytes = (bytes?: number) => {
     if (!bytes || bytes <= 0) return '0 MB';
     const mb = bytes / (1024 * 1024);
@@ -161,6 +189,22 @@ export default function DashboardPage() {
 
           {/* Quick Actions Buttons */}
           <div className="flex flex-wrap items-center gap-3">
+            {(loading || kbs.length > 0) && (
+              <button
+                type="button"
+                onClick={handleSeedDemo}
+                disabled={seedingDemo}
+                className="inline-flex items-center gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-2.5 text-xs font-semibold text-teal-300 hover:bg-teal-500/20 transition-colors disabled:opacity-50"
+              >
+                {seedingDemo ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4 text-teal-400" />
+                )}
+                Load Sample Enterprise Docs
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setShowCreateKbModal(true)}
@@ -196,6 +240,113 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* ── Seeder Status / Error Banners ────────────────────────────────── */}
+      {seedError && (
+        <div className="rounded-xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-xs text-red-300 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+            <span>Failed to load sample enterprise workspace: {seedError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSeedError(null)}
+            className="text-red-400 hover:text-white transition-colors"
+            aria-label="Dismiss error"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {seededKbResult && !autoOpenChat && (
+        <div className="rounded-xl border border-teal-500/30 bg-teal-950/30 px-4 py-3 text-xs text-teal-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-teal-400 shrink-0" />
+            <span>
+              Sample workspace <strong className="text-white">{seededKbResult.name}</strong> is ready with 3 indexed enterprise files.
+            </span>
+          </div>
+          <div className="flex items-center gap-3">
+            <Link
+              href={`/chat/?kbId=${encodeURIComponent(seededKbResult.id)}`}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-500 transition-colors"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Open in AI Chat
+            </Link>
+            <button
+              type="button"
+              onClick={() => setSeededKbResult(null)}
+              className="text-teal-300 hover:text-white transition-colors"
+              aria-label="Dismiss notification"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Empty-State Onboarding Card (when 0 Knowledge Bases) ─────────── */}
+      {!loading && kbs.length === 0 && (
+        <div className="rounded-2xl border border-teal-500/20 bg-gradient-to-br from-teal-950/25 via-[#0e0e14] to-blue-950/25 p-6 shadow-xl space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="space-y-2 max-w-2xl">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-teal-300 border border-teal-500/20">
+                <Sparkles className="h-3 w-3" />
+                One-Click Enterprise Demo Workspace
+              </div>
+              <h2 className="text-lg font-bold text-white">
+                Explore Quantiva immediately with sample enterprise documents
+              </h2>
+              <p className="text-xs text-neutral-400 leading-relaxed">
+                Provision a pre-indexed workspace containing executive PDFs, structured markdown SLAs, and CSV revenue metrics for instant citation QA and Python analytics.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-mono text-neutral-300">
+                  <Files className="h-3 w-3 text-blue-400" />
+                  Q4_2026_Executive_Brief.pdf
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-mono text-neutral-300">
+                  <Files className="h-3 w-3 text-teal-400" />
+                  Regional_Revenue_Breakdown.csv
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-mono text-neutral-300">
+                  <Files className="h-3 w-3 text-purple-400" />
+                  AI_Security_Governance_Charter.md
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={handleSeedDemo}
+                disabled={seedingDemo}
+                className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-5 py-3 text-xs font-semibold text-white shadow-lg shadow-teal-600/25 hover:bg-teal-500 transition-colors disabled:opacity-50"
+              >
+                {seedingDemo ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                Load Sample Enterprise Docs
+              </button>
+
+              <label className="inline-flex items-center gap-2 text-xs text-neutral-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoOpenChat}
+                  onChange={(e) => setAutoOpenChat(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-white/20 bg-black/40 text-teal-500 focus:ring-teal-500"
+                />
+                <span>Auto-open in AI Chat</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Summary Cards Grid ───────────────────────────────────────────── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">

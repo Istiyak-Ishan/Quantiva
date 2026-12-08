@@ -815,6 +815,97 @@ export interface KnowledgeBaseDetailResponse {
   updated_at: string;
 }
 
+export interface StarterPromptItem {
+  id: string;
+  label: string;
+  category: string;
+  mode: 'direct' | 'agentic';
+  prompt: string;
+}
+
+export interface SeedDemoWorkspaceResponse extends KnowledgeBaseDetailResponse {
+  status?: string;
+  already_existed: boolean;
+  knowledge_base: KnowledgeBaseItem;
+  starter_prompts: StarterPromptItem[];
+}
+
+export const DEMO_KB_NAME = 'Quantiva Enterprise Demo';
+
+export const DEFAULT_DEMO_STARTER_PROMPTS: StarterPromptItem[] = [
+  {
+    id: 'demo-citation-exec-brief',
+    label: 'Executive Metrics & Citations',
+    category: 'citation',
+    mode: 'direct',
+    prompt:
+      'According to Q4_2026_Executive_Brief.pdf, what were Q4 2026 ARR, Net Dollar Retention, and the SOC 2 Type II compliance audit findings? Cite exact pages.',
+  },
+  {
+    id: 'demo-table-governance-sla',
+    label: 'Governance SLA Table',
+    category: 'table',
+    mode: 'direct',
+    prompt:
+      'From AI_Security_Governance_Charter.md, summarize the Incident Response SLA table including severity levels, initial response targets, escalation owners, and remediation windows.',
+  },
+  {
+    id: 'demo-agentic-regional-csv',
+    label: 'Regional Revenue Python Analysis',
+    category: 'analytics',
+    mode: 'agentic',
+    prompt:
+      'Using Regional_Revenue_Breakdown.csv, run a Python analysis to compute total revenue by region, revenue per headcount, and average P95 latency across quarters.',
+  },
+];
+
+const STARTER_PROMPTS_STORAGE_PREFIX = 'quantiva.starter_prompts.';
+
+export function saveStarterPromptsForKB(kbId: string, prompts: StarterPromptItem[]): void {
+  if (typeof window === 'undefined' || !kbId || !Array.isArray(prompts) || prompts.length === 0) {
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      `${STARTER_PROMPTS_STORAGE_PREFIX}${kbId}`,
+      JSON.stringify(prompts)
+    );
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+export function getStarterPromptsForKB(
+  kbId: string,
+  kbName?: string | null
+): StarterPromptItem[] | null {
+  if (typeof window !== 'undefined' && kbId) {
+    try {
+      const raw = window.sessionStorage.getItem(`${STARTER_PROMPTS_STORAGE_PREFIX}${kbId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed as StarterPromptItem[];
+        }
+      }
+    } catch {
+      // Fall back to default demo prompts if matching demo KB
+    }
+  }
+  if (kbName === DEMO_KB_NAME) {
+    return DEFAULT_DEMO_STARTER_PROMPTS;
+  }
+  return null;
+}
+
+export const seedDemoKnowledgeBase = async (): Promise<SeedDemoWorkspaceResponse> => {
+  const res = (
+    await api.post<SeedDemoWorkspaceResponse>('/knowledge-bases/seed-demo', {}, { timeout: 60_000 })
+  ).data;
+  saveStarterPromptsForKB(res.id, res.starter_prompts);
+  return res;
+};
+
 export const getKnowledgeBase = async (kbId: string): Promise<KnowledgeBaseDetailResponse> => {
   return (await api.get<KnowledgeBaseDetailResponse>(`/knowledge-bases/${kbId}`)).data;
 };

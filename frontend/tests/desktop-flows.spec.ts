@@ -10,6 +10,7 @@ interface DesktopMockOptions {
   emptyOnboarding?: boolean;
   evalNoMetrics?: boolean;
   agenticPythonConversation?: boolean;
+  initialKbs?: Array<Record<string, unknown>>;
 }
 
 interface DesktopMockState {
@@ -18,9 +19,37 @@ interface DesktopMockState {
   retrievalSettings: Record<string, unknown>;
   knowledgeBases: Array<Record<string, unknown>>;
   documents: Array<Record<string, unknown>>;
+  conversations: Array<Record<string, unknown>>;
   systemMode: { operating_mode: string; onboarding_completed: boolean };
   restarted: boolean;
 }
+
+const DEMO_STARTER_PROMPTS = [
+  {
+    id: 'demo-citation-exec-brief',
+    label: 'Executive Metrics & Citations',
+    category: 'citation',
+    mode: 'direct',
+    prompt:
+      'According to Q4_2026_Executive_Brief.pdf, what were Q4 2026 ARR, Net Dollar Retention, and the SOC 2 Type II compliance audit findings? Cite exact pages.',
+  },
+  {
+    id: 'demo-table-governance-sla',
+    label: 'Governance SLA Table',
+    category: 'table',
+    mode: 'direct',
+    prompt:
+      'From AI_Security_Governance_Charter.md, summarize the Incident Response SLA table including severity levels, initial response targets, escalation owners, and remediation windows.',
+  },
+  {
+    id: 'demo-agentic-regional-csv',
+    label: 'Regional Revenue Python Analysis',
+    category: 'analytics',
+    mode: 'agentic',
+    prompt:
+      'Using Regional_Revenue_Breakdown.csv, run a Python analysis to compute total revenue by region, revenue per headcount, and average P95 latency across quarters.',
+  },
+];
 
 async function installTauriAndMockBackend(
   page: Page,
@@ -75,24 +104,39 @@ async function installTauriAndMockBackend(
       citation_strictness: 'strict',
       is_default: true,
     },
-    knowledgeBases: options.emptyOnboarding
-      ? []
-      : [
-          {
-            id: 'kb-1',
-            name: 'Default Knowledge Base',
-            description: 'Desktop workspace',
-            embedding_config_id: 'emb-default-1',
-            retrieval_config_id: 'ret-1',
-            document_count: 0,
-            chunk_count: 0,
-            embedding_dimensions: 384,
-            is_healthy: true,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          },
-        ],
+    knowledgeBases:
+      options.initialKbs !== undefined
+        ? options.initialKbs
+        : options.emptyOnboarding
+          ? []
+          : [
+              {
+                id: 'kb-1',
+                name: 'Default Knowledge Base',
+                description: 'Desktop workspace',
+                embedding_config_id: 'emb-default-1',
+                retrieval_config_id: 'ret-1',
+                document_count: 0,
+                chunk_count: 0,
+                embedding_dimensions: 384,
+                is_healthy: true,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
     documents: [],
+    conversations: options.agenticPythonConversation
+      ? [
+          {
+            id: 'conv-py-1',
+            knowledge_base_id: 'kb-1',
+            title: 'Q3 Financial Margin Analysis',
+            model_config_id: 'llm-default-1',
+            created_at: '2026-10-01T12:00:00.000Z',
+            updated_at: '2026-10-01T12:01:00.000Z',
+          },
+        ]
+      : [],
     systemMode: {
       operating_mode: 'fully_local',
       onboarding_completed: !options.emptyOnboarding,
@@ -289,6 +333,74 @@ async function installTauriAndMockBackend(
       return json(state.retrievalSettings);
     }
 
+    if (path.endsWith('/knowledge-bases/seed-demo') && method === 'POST') {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const existingKb = state.knowledgeBases.find((kb) => kb.id === 'kb-enterprise-demo');
+      const now = new Date().toISOString();
+      const demoKb = existingKb ?? {
+        id: 'kb-enterprise-demo',
+        name: 'Quantiva Enterprise Demo',
+        description:
+          'Pre-indexed enterprise workspace with Q4 executive brief, governance SLAs, and regional revenue CSV.',
+        embedding_config_id: 'emb-default-1',
+        embedding_provider: 'sentence_transformers',
+        embedding_model_name: 'intfloat/multilingual-e5-small',
+        embedding_dimensions: 384,
+        retrieval_config_id: 'ret-1',
+        document_count: 3,
+        chunk_count: 18,
+        vector_collection_name: 'kb_enterprise_demo',
+        is_healthy: true,
+        reindex_required: false,
+        created_at: now,
+        updated_at: now,
+      };
+
+      if (!existingKb) {
+        state.knowledgeBases.push(demoKb);
+        state.documents.push(
+          {
+            id: 'doc-demo-1',
+            knowledge_base_id: 'kb-enterprise-demo',
+            filename: 'Q4_2026_Executive_Brief.pdf',
+            file_type: 'pdf',
+            file_size_bytes: 245760,
+            status: 'READY',
+            chunk_count: 8,
+            created_at: now,
+          },
+          {
+            id: 'doc-demo-2',
+            knowledge_base_id: 'kb-enterprise-demo',
+            filename: 'Regional_Revenue_Breakdown.csv',
+            file_type: 'csv',
+            file_size_bytes: 18432,
+            status: 'READY',
+            chunk_count: 5,
+            created_at: now,
+          },
+          {
+            id: 'doc-demo-3',
+            knowledge_base_id: 'kb-enterprise-demo',
+            filename: 'AI_Security_Governance_Charter.md',
+            file_type: 'md',
+            file_size_bytes: 14336,
+            status: 'READY',
+            chunk_count: 5,
+            created_at: now,
+          }
+        );
+      }
+
+      return json({
+        ...demoKb,
+        status: 'ready',
+        already_existed: Boolean(existingKb),
+        knowledge_base: demoKb,
+        starter_prompts: DEMO_STARTER_PROMPTS,
+      });
+    }
+
     if (path.endsWith('/knowledge-bases')) {
       if (method === 'POST') {
         const body = req.postDataJSON() as Record<string, unknown>;
@@ -344,19 +456,66 @@ async function installTauriAndMockBackend(
     }
 
     if (path.endsWith('/conversations')) {
-      if (options.agenticPythonConversation) {
-        return json([
-          {
-            id: 'conv-py-1',
-            knowledge_base_id: 'kb-1',
-            title: 'Q3 Financial Margin Analysis',
-            model_config_id: 'llm-default-1',
-            created_at: '2026-10-01T12:00:00.000Z',
-            updated_at: '2026-10-01T12:01:00.000Z',
-          },
-        ]);
+      if (method === 'POST') {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        const now = new Date().toISOString();
+        const created = {
+          id: `conv-${state.conversations.length + 1}`,
+          knowledge_base_id: String(body.knowledge_base_id || 'kb-1'),
+          title: String(body.title || 'New Conversation'),
+          model_config_id: body.model_config_id ?? null,
+          created_at: now,
+          updated_at: now,
+        };
+        state.conversations.unshift(created);
+        return json(created, 201);
       }
-      return json([]);
+      const kbIdFilter = url.searchParams.get('kb_id');
+      const filtered = kbIdFilter
+        ? state.conversations.filter((c) => c.knowledge_base_id === kbIdFilter)
+        : state.conversations;
+      return json(filtered);
+    }
+
+    const convAskMatch = path.match(/\/conversations\/([^/]+)\/ask$/);
+    if (convAskMatch && method === 'POST') {
+      const sseEvents = [
+        `event: status\ndata: ${JSON.stringify({ stage: 'Searching Dense & FTS5 Indexes…' })}`,
+        `event: sources\ndata: ${JSON.stringify([
+          {
+            chunk_id: 'chk-demo-1',
+            content:
+              'Q4 2026 ARR reached $48.6M (+38% YoY) with 124% Net Dollar Retention and zero critical SOC 2 Type II audit exceptions.',
+            score: 0.96,
+            metadata: {
+              source_file: 'Q4_2026_Executive_Brief.pdf',
+              page_number: 2,
+            },
+            final_rank: 1,
+          },
+        ])}`,
+        `event: citations\ndata: ${JSON.stringify([
+          {
+            marker: '[1]',
+            index: 1,
+            chunk_id: 'chk-demo-1',
+            document_id: 'doc-demo-1',
+            source_file: 'Q4_2026_Executive_Brief.pdf',
+            page_number: 2,
+            quote_snippet:
+              'Q4 2026 ARR reached $48.6M with 124% NDR and zero critical SOC 2 exceptions.',
+          },
+        ])}`,
+        `event: token_delta\ndata: ${JSON.stringify({
+          text: 'Q4 2026 ARR reached $48.6M with 124% NDR and zero critical SOC 2 exceptions [1].',
+        })}`,
+        `event: done\ndata: ${JSON.stringify({ latency_ms: 145 })}`,
+      ];
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: `${sseEvents.join('\n\n')}\n\n`,
+      });
     }
 
     const convMessagesMatch = path.match(/\/conversations\/([^/]+)\/messages$/);
@@ -673,6 +832,47 @@ test('Agentic chat message renders Sandboxed Python Execution badge, code snippe
   await expect(page.getByText('Blocked by AST Security Policy')).toBeVisible();
   await expect(
     page.getByText(/Import of 'subprocess' is disallowed by LocalPythonSandbox AST policy/i)
+  ).toBeVisible();
+
+  expect(consoleErrors).toEqual([]);
+});
+
+test('loads sample enterprise workspace and runs a starter prompt chip in chat', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    consoleErrors.push(err.message);
+  });
+
+  await installTauriAndMockBackend(page, { initialKbs: [] });
+
+  await page.goto('/knowledge-bases/');
+  const loadDemoBtn = page.getByRole('button', { name: 'Load Sample Enterprise Docs' });
+  await expect(loadDemoBtn).toBeVisible();
+  await loadDemoBtn.click();
+
+  await expect(page).toHaveURL(/\/chat\/\?kbId=kb-enterprise-demo/);
+  await expect(
+    page.getByRole('heading', { name: 'Chat with Quantiva Enterprise Demo' })
+  ).toBeVisible();
+
+  await expect(page.getByText('Executive Metrics & Citations')).toBeVisible();
+  await expect(page.getByText('Governance SLA Table')).toBeVisible();
+  await expect(page.getByText('Regional Revenue Python Analysis')).toBeVisible();
+
+  await page.getByTestId('starter-prompt-chip-demo-citation-exec-brief').click();
+
+  await expect(
+    page.getByText(/According to Q4_2026_Executive_Brief\.pdf, what were Q4 2026 ARR/i)
+  ).toBeVisible();
+  await expect(
+    page.getByText(/Q4 2026 ARR reached \$48\.6M with 124% NDR/i)
   ).toBeVisible();
 
   expect(consoleErrors).toEqual([]);

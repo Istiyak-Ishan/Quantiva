@@ -51,9 +51,11 @@ import {
   getConversationMessages,
   deleteConversation,
   streamConversationAsk,
+  getStarterPromptsForKB,
   KnowledgeBaseItem,
   LLMConfig,
   ConversationMessage,
+  StarterPromptItem,
 } from '@/lib/api';
 import { useChatStore } from '@/store/useChatStore';
 import { EvidencePanel } from '@/components/chat/EvidencePanel';
@@ -193,6 +195,42 @@ function MarkdownAnswer({
   );
 }
 
+// ─── FALLBACK STARTER PROMPTS ─────────────────────────────────────────────────
+
+const FALLBACK_STARTER_PROMPTS: StarterPromptItem[] = [
+  {
+    id: 'fallback-verified-citations',
+    label: 'Verified Citations',
+    category: 'citation',
+    mode: 'direct',
+    prompt: 'Summarize the core findings and action items with exact source citations.',
+  },
+  {
+    id: 'fallback-structured-table',
+    label: 'Structured Table Query',
+    category: 'table',
+    mode: 'direct',
+    prompt: 'What are the key financial numbers, metrics, and SLA tables reported?',
+  },
+  {
+    id: 'fallback-agentic-python',
+    label: 'Agentic Python Aggregation',
+    category: 'analytics',
+    mode: 'agentic',
+    prompt: 'Run a Python analysis to aggregate key metrics, averages, and trends across records.',
+  },
+];
+
+function getStarterPromptBadge(item: StarterPromptItem): string {
+  if (item.mode === 'agentic' || item.category === 'analytics') {
+    return 'Agentic Python';
+  }
+  if (item.category === 'table') {
+    return 'Markdown Table';
+  }
+  return 'Citation QA';
+}
+
 // ─── CHAT WORKSPACE INNER COMPONENT ───────────────────────────────────────────
 
 function ChatWorkspace() {
@@ -270,6 +308,12 @@ function ChatWorkspace() {
     }
     useChatStore.getState().resetStream();
   }, []);
+
+  useEffect(() => {
+    if (urlKbId) {
+      setSelectedKbId(urlKbId);
+    }
+  }, [urlKbId]);
 
   useEffect(() => {
     if (urlConvId) {
@@ -556,6 +600,8 @@ function ChatWorkspace() {
   };
 
   const selectedKb = knowledgeBases.find((k) => k.id === selectedKbId);
+  const starterPrompts =
+    getStarterPromptsForKB(selectedKbId, selectedKb?.name) ?? FALLBACK_STARTER_PROMPTS;
 
   return (
     <div className="flex h-full w-full bg-[#0a0a0f] text-neutral-100 overflow-hidden select-none">
@@ -775,7 +821,7 @@ function ChatWorkspace() {
             </div>
           ) : messages.length === 0 && !isStreaming ? (
             /* Empty state */
-            <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-4 py-12">
+            <div className="h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto space-y-4 py-12">
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500/20 to-purple-500/20 border border-white/10 shadow-xl">
                 <Sparkles className="h-7 w-7 text-blue-400" />
               </div>
@@ -783,29 +829,49 @@ function ChatWorkspace() {
                 <h3 className="text-base font-bold text-white">
                   {selectedKb ? `Chat with ${selectedKb.name}` : 'Quantiva AI Assistant'}
                 </h3>
-                <p className="text-xs text-neutral-400 mt-1 leading-relaxed">
+                <p className="text-xs text-neutral-400 mt-1 leading-relaxed max-w-md mx-auto">
                   Ask questions across all indexed documents, tables, and notes. Responses include
                   interactive inline citations and verifiable evidence chunks.
                 </p>
               </div>
 
-              {/* Sample queries */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full pt-2">
-                {[
-                  'Summarize the core findings and action items',
-                  'What are the key financial numbers reported?',
-                  'Extract key dates, milestones, and deadlines',
-                  'Analyze risk factors and discrepancies',
-                ].map((promptText) => (
-                  <button
-                    key={promptText}
-                    type="button"
-                    onClick={() => void handleSend(promptText)}
-                    className="p-2.5 rounded-xl border border-white/10 bg-white/[0.02] hover:bg-white/[0.06] text-left text-xs text-neutral-300 hover:text-white transition-all shadow-sm"
-                  >
-                    {promptText}
-                  </button>
-                ))}
+              {/* Starter Prompt Chips */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full pt-2">
+                {starterPrompts.map((item) => {
+                  const badgeText = getStarterPromptBadge(item);
+                  const isAgenticChip = item.mode === 'agentic' || item.category === 'analytics';
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`starter-prompt-chip-${item.id}`}
+                      disabled={!selectedKbId}
+                      onClick={() => {
+                        if (item.mode) setMode(item.mode);
+                        void handleSend(item.prompt);
+                      }}
+                      className="flex flex-col justify-between gap-2 p-3.5 rounded-xl border border-white/10 bg-white/[0.02] hover:bg-white/[0.06] hover:border-white/20 text-left transition-all shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <div className="space-y-1.5">
+                        <span
+                          className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-semibold border ${
+                            isAgenticChip
+                              ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+                              : item.category === 'table'
+                                ? 'bg-teal-500/15 text-teal-300 border-teal-500/30'
+                                : 'bg-blue-500/15 text-blue-300 border-blue-500/30'
+                          }`}
+                        >
+                          {badgeText}
+                        </span>
+                        <div className="text-xs font-semibold text-white">{item.label}</div>
+                      </div>
+                      <p className="text-[11px] text-neutral-400 line-clamp-3 leading-relaxed">
+                        {item.prompt}
+                      </p>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : (

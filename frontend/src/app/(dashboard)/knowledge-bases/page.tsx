@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Database,
   Plus,
@@ -19,6 +20,9 @@ import {
   Loader2,
   Check,
   FolderOpen,
+  Sparkles,
+  MessageSquare,
+  X,
 } from 'lucide-react';
 import {
   getKnowledgeBases,
@@ -26,15 +30,24 @@ import {
   reindexKnowledgeBase,
   exportKnowledgeBase,
   importKnowledgeBase,
+  seedDemoKnowledgeBase,
+  errorMessage,
   KnowledgeBaseItem,
 } from '@/lib/api';
 import { CreateKBModal } from '@/components/knowledge-bases/CreateKBModal';
 
 export default function KnowledgeBasesPage() {
+  const router = useRouter();
   const [kbs, setKbs] = useState<KnowledgeBaseItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
+
+  // Sample Enterprise Workspace Seeder state
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [autoOpenChat, setAutoOpenChat] = useState(true);
+  const [seededKbId, setSeededKbId] = useState<string | null>(null);
+  const [seedError, setSeedError] = useState<string | null>(null);
 
   // Reindexing state per KB
   const [reindexingId, setReindexingId] = useState<string | null>(null);
@@ -64,6 +77,23 @@ export default function KnowledgeBasesPage() {
   useEffect(() => {
     void fetchKBs();
   }, [fetchKBs]);
+
+  const handleSeedDemo = async () => {
+    setSeedingDemo(true);
+    setSeedError(null);
+    try {
+      const res = await seedDemoKnowledgeBase();
+      setSeededKbId(res.id);
+      await fetchKBs();
+      if (autoOpenChat) {
+        router.push(`/chat/?kbId=${encodeURIComponent(res.id)}`);
+      }
+    } catch (err) {
+      setSeedError(errorMessage(err));
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
 
   // 1-Click Reindex
   const handleReindex = async (kbId: string) => {
@@ -158,6 +188,18 @@ export default function KnowledgeBasesPage() {
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
 
+          {(kbs.length > 0 || Boolean(search)) && (
+            <button
+              type="button"
+              onClick={handleSeedDemo}
+              disabled={seedingDemo}
+              className="inline-flex items-center gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3.5 py-2 text-xs font-semibold text-teal-300 hover:bg-teal-500/20 transition-colors disabled:opacity-50"
+            >
+              {seedingDemo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-teal-400" />}
+              Load Sample Enterprise Docs
+            </button>
+          )}
+
           {/* Import .qkb Package */}
           <input
             type="file"
@@ -187,6 +229,49 @@ export default function KnowledgeBasesPage() {
           </button>
         </div>
       </div>
+
+      {seedError && (
+        <div className="rounded-xl border border-red-500/30 bg-red-950/30 p-3 text-xs text-red-300 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+            <span>Failed to load sample enterprise workspace: {seedError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSeedError(null)}
+            className="text-red-400 hover:text-white transition-colors"
+            aria-label="Dismiss error"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {!autoOpenChat && seededKbId && (
+        <div className="rounded-xl border border-teal-500/30 bg-teal-950/25 p-3 text-xs text-teal-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-teal-400 shrink-0" />
+            <span>Sample Enterprise Workspace is ready and indexed.</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <Link
+              href={`/chat/?kbId=${encodeURIComponent(seededKbId)}`}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-500 transition-colors"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Open in AI Chat
+            </Link>
+            <button
+              type="button"
+              onClick={() => setSeededKbId(null)}
+              className="text-teal-300 hover:text-white transition-colors"
+              aria-label="Dismiss notification"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {importMessage && (
         <div className="rounded-xl border border-green-500/20 bg-green-950/20 p-3 text-xs text-green-300 flex items-center gap-2">
@@ -223,14 +308,42 @@ export default function KnowledgeBasesPage() {
               : 'Create a knowledge base to lock an embedding space and start indexing documents.'}
           </p>
           {!search && (
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-blue-600/30 hover:bg-blue-500 transition-colors"
-            >
-              <Plus className="h-4 w-4" />
-              Create Knowledge Base
-            </button>
+            <div className="flex flex-col items-center gap-3 pt-2">
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleSeedDemo}
+                  disabled={seedingDemo}
+                  className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-teal-600/30 hover:bg-teal-500 transition-colors disabled:opacity-50"
+                >
+                  {seedingDemo ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" />
+                  )}
+                  Load Sample Enterprise Docs
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-blue-600/30 hover:bg-blue-500 transition-colors"
+                >
+                  <Plus className="h-4 w-4" />
+                  Create Knowledge Base
+                </button>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-neutral-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoOpenChat}
+                  onChange={(e) => setAutoOpenChat(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-white/20 bg-black/40 text-teal-500 focus:ring-teal-500"
+                />
+                <span>Auto-open in AI Chat</span>
+              </label>
+            </div>
           )}
         </div>
       ) : (

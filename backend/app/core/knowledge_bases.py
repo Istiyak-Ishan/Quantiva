@@ -304,6 +304,12 @@ class KnowledgeBaseService:
         )
         return kb
 
+    async def seed_demo_workspace(self, *, timeout_seconds: float = 60.0) -> dict[str, Any]:
+        """Idempotently create and ingest the curated Quantiva Enterprise Demo workspace."""
+        from app.core.demo_seeder import seed_demo_workspace as _seed_demo_workspace
+
+        return await _seed_demo_workspace(self, timeout_seconds=timeout_seconds)
+
     def list_knowledge_bases(self) -> list[KnowledgeBaseSummary]:
         """List all knowledge bases with aggregated statistics."""
         with self.session_factory() as session:

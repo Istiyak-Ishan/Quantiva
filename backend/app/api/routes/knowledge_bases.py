@@ -82,6 +82,24 @@ async def create_knowledge_base(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
 
+@router.post("/seed-demo", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+async def seed_demo_knowledge_base(
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> dict[str, Any]:
+    """Idempotently seed the curated Quantiva Enterprise Demo workspace and starter prompts."""
+    try:
+        return await service.seed_demo_workspace()
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"Demo workspace seeding timed out: {exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
 @router.get("/{kb_id}", response_model=dict[str, Any])
 async def get_knowledge_base(
     kb_id: str,

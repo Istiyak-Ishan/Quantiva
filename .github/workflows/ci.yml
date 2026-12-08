@@ -158,4 +158,14 @@ jobs:
       - name: Audit Python dependencies
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r backend/requirements.txt
+          for attempt in 1 2 3; do
+            echo "Running pip-audit (attempt ${attempt}/3)..."
+            if pip-audit --vulnerability-service osv --timeout 60 -r backend/requirements.txt; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "pip-audit failed on attempt ${attempt}; retrying in 10s..."
+              sleep 10
+            fi
+          done
+          exit 1

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build the Quantiva Desktop Backend with PyInstaller (--onedir, CPU-only).
 
@@ -142,14 +142,19 @@ else {
 
         Write-Host "[3/5] Installing dependencies (CPU-only PyTorch)..." -ForegroundColor Yellow
 
-        # Install CPU-only PyTorch from the official CPU index.
-        # This saves > 2 GB compared to the full CUDA-bundled wheel.
-        Write-Host "       Installing CPU-only PyTorch..."
+        # Install CPU-only PyTorch pinned to requirements.txt version from the official CPU index.
+        # This saves > 2 GB compared to the full CUDA-bundled wheel and prevents requirements.txt
+        # from replacing CPU torch with a CUDA wheel.
+        Write-Host "       Installing CPU-only PyTorch (torch==2.15.0)..."
         & $VenvPip install --quiet `
-            torch torchvision torchaudio `
+            "torch==2.15.0" `
             --index-url https://download.pytorch.org/whl/cpu 2>&1 |
         ForEach-Object { "$_" } |
         Select-String -Pattern "ERROR|error" -SimpleMatch | ForEach-Object { Write-Warning $_ }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to install CPU-only PyTorch (exit code $LASTEXITCODE)."
+            exit 1
+        }
 
         # Install project requirements.
         $RequirementsFile = Join-Path $BackendDir "requirements.txt"
@@ -158,6 +163,10 @@ else {
             & $VenvPip install --quiet -r $RequirementsFile 2>&1 |
             ForEach-Object { "$_" } |
             Select-String -Pattern "ERROR|error" -SimpleMatch | ForEach-Object { Write-Warning $_ }
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Failed to install backend/requirements.txt (exit code $LASTEXITCODE)."
+                exit 1
+            }
         }
         else {
             Write-Warning "       No requirements.txt found - skipping."
@@ -170,7 +179,14 @@ else {
 
 # Install pinned PyInstaller version if missing or mismatched.
 $PyInstallerVersion = "6.22.3"
-$CurrentPyInstallerVersion = & $VenvPython -c "import PyInstaller; print(PyInstaller.__version__)" 2>$null
+$PrevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $CurrentPyInstallerVersion = (& $VenvPython -c "import importlib.metadata as m`ntry:`n print(m.version('pyinstaller'))`nexcept m.PackageNotFoundError:`n pass" 2>$null | Out-String).Trim()
+}
+finally {
+    $ErrorActionPreference = $PrevEAP
+}
 if ($CurrentPyInstallerVersion -ne $PyInstallerVersion) {
     Write-Host "       Installing PyInstaller ($PyInstallerVersion)..."
     $PrevEAP = $ErrorActionPreference

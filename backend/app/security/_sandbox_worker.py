@@ -682,7 +682,7 @@ def _read_payload_bytes(argv: Sequence[str] | None = None) -> bytes:
 
 
 def _apply_posix_limits(max_memory_bytes: int | None, timeout_seconds: float | None) -> None:
-    """Apply OS-level address space and CPU limits gracefully on POSIX platforms."""
+    """Apply OS-level heap, address space, and CPU limits gracefully on POSIX platforms."""
     if sys.platform == "win32":
         return
     try:
@@ -690,16 +690,32 @@ def _apply_posix_limits(max_memory_bytes: int | None, timeout_seconds: float | N
     except ImportError:
         return
 
-    if max_memory_bytes and max_memory_bytes > 0 and hasattr(resource, "RLIMIT_AS"):
-        try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-            limit = int(max_memory_bytes)
-            if hard != resource.RLIM_INFINITY:
-                limit = min(limit, hard)
-            target_soft = limit if soft == resource.RLIM_INFINITY else min(soft, limit)
-            resource.setrlimit(resource.RLIMIT_AS, (target_soft, limit))
-        except (ValueError, OSError):
-            pass
+    if max_memory_bytes and max_memory_bytes > 0:
+        # Cap private heap/anonymous data allocations at the exact configured limit.
+        if hasattr(resource, "RLIMIT_DATA"):
+            try:
+                soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+                limit = int(max_memory_bytes)
+                if hard != resource.RLIM_INFINITY:
+                    limit = min(limit, hard)
+                target_soft = limit if soft == resource.RLIM_INFINITY else min(soft, limit)
+                resource.setrlimit(resource.RLIMIT_DATA, (target_soft, limit))
+            except (ValueError, OSError):
+                pass
+
+        # Cap total virtual address space with headroom for shared C extensions
+        # (numpy/pandas/OpenBLAS .so mappings) so safe imports do not fail with
+        # spurious MemoryError while virtual-memory bombs remain blocked.
+        if hasattr(resource, "RLIMIT_AS"):
+            try:
+                soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+                as_limit = max(int(max_memory_bytes) * 2, 1024 * 1024 * 1024)
+                if hard != resource.RLIM_INFINITY:
+                    as_limit = min(as_limit, hard)
+                target_soft = as_limit if soft == resource.RLIM_INFINITY else min(soft, as_limit)
+                resource.setrlimit(resource.RLIMIT_AS, (target_soft, as_limit))
+            except (ValueError, OSError):
+                pass
 
     if timeout_seconds and timeout_seconds > 0 and hasattr(resource, "RLIMIT_CPU"):
         try:

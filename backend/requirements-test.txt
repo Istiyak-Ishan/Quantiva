@@ -5,3 +5,14 @@ httpx==0.28.1
 ruff==0.17.4
 mypy==2.4.1
 -r requirements-eval.txt
+
+# Legacy SaaS compatibility regression suite dependencies
+# (test-only; intentionally excluded from desktop/web requirements.txt)
+asyncpg==0.31.0
+redis==8.1.0
+boto3==1.40.61
+celery==5.6.3
+sse-starlette==3.6.0
+rank-bm25==0.2.2
+RestrictedPython==9.0
+fastmcp==4.1.6

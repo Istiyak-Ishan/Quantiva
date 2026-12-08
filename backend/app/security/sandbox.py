@@ -12,7 +12,6 @@ import ctypes
 import json
 import os
 import sys
-from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -44,6 +43,14 @@ _THREAD_SUSPEND_RESUME = 0x0002
 _CREATE_SUSPENDED = 0x00000004
 _CREATE_NO_WINDOW = 0x08000000
 
+# Portable fixed-width aliases matching Win32 types (avoids importing
+# ctypes.wintypes at top level, which raises ValueError on POSIX platforms).
+_WIN_DWORD = ctypes.c_uint32
+_WIN_LONG = ctypes.c_int32
+_WIN_BOOL = ctypes.c_int32
+_WIN_HANDLE = ctypes.c_void_p
+_WIN_LPCWSTR = ctypes.c_wchar_p
+
 _kernel32_dll: Any | None = None
 
 
@@ -51,13 +58,13 @@ class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("PerProcessUserTimeLimit", ctypes.c_int64),
         ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", wintypes.DWORD),
+        ("LimitFlags", _WIN_DWORD),
         ("MinimumWorkingSetSize", ctypes.c_size_t),
         ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", wintypes.DWORD),
+        ("ActiveProcessLimit", _WIN_DWORD),
         ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", wintypes.DWORD),
-        ("SchedulingClass", wintypes.DWORD),
+        ("PriorityClass", _WIN_DWORD),
+        ("SchedulingClass", _WIN_DWORD),
     ]
 
 
@@ -85,13 +92,13 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 class _THREADENTRY32(ctypes.Structure):
     _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ThreadID", wintypes.DWORD),
-        ("th32OwnerProcessID", wintypes.DWORD),
-        ("tpBasePri", wintypes.LONG),
-        ("tpDeltaPri", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
+        ("dwSize", _WIN_DWORD),
+        ("cntUsage", _WIN_DWORD),
+        ("th32ThreadID", _WIN_DWORD),
+        ("th32OwnerProcessID", _WIN_DWORD),
+        ("tpBasePri", _WIN_LONG),
+        ("tpDeltaPri", _WIN_LONG),
+        ("dwFlags", _WIN_DWORD),
     ]
 
 
@@ -112,40 +119,40 @@ def _get_kernel32() -> Any:
         return _kernel32_dll
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, _WIN_LPCWSTR]
+    k32.CreateJobObjectW.restype = _WIN_HANDLE
 
     k32.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
+        _WIN_HANDLE,
         ctypes.c_int,
         ctypes.c_void_p,
-        wintypes.DWORD,
+        _WIN_DWORD,
     ]
-    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.SetInformationJobObject.restype = _WIN_BOOL
 
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [_WIN_DWORD, _WIN_BOOL, _WIN_DWORD]
+    k32.OpenProcess.restype = _WIN_HANDLE
 
-    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [_WIN_HANDLE, _WIN_HANDLE]
+    k32.AssignProcessToJobObject.restype = _WIN_BOOL
 
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [_WIN_DWORD, _WIN_DWORD]
+    k32.CreateToolhelp32Snapshot.restype = _WIN_HANDLE
 
-    k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
-    k32.Thread32First.restype = wintypes.BOOL
+    k32.Thread32First.argtypes = [_WIN_HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32First.restype = _WIN_BOOL
 
-    k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
-    k32.Thread32Next.restype = wintypes.BOOL
+    k32.Thread32Next.argtypes = [_WIN_HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32Next.restype = _WIN_BOOL
 
-    k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenThread.restype = wintypes.HANDLE
+    k32.OpenThread.argtypes = [_WIN_DWORD, _WIN_BOOL, _WIN_DWORD]
+    k32.OpenThread.restype = _WIN_HANDLE
 
-    k32.ResumeThread.argtypes = [wintypes.HANDLE]
-    k32.ResumeThread.restype = wintypes.DWORD
+    k32.ResumeThread.argtypes = [_WIN_HANDLE]
+    k32.ResumeThread.restype = _WIN_DWORD
 
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [_WIN_HANDLE]
+    k32.CloseHandle.restype = _WIN_BOOL
 
     _kernel32_dll = k32
     return k32
@@ -221,7 +228,7 @@ class _WindowsJobObject:
     def resume_pid(self, pid: int) -> None:
         """Resume all suspended threads belonging to *pid*."""
         snapshot = self._k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
-        invalid_handle = wintypes.HANDLE(-1).value
+        invalid_handle = _WIN_HANDLE(-1).value
         if not snapshot or snapshot == invalid_handle:
             _raise_win_error()
         try:
@@ -360,10 +367,16 @@ class LocalPythonSandbox:
         ).encode("utf-8")
         # Do not inherit API keys, credentials, proxy variables, PATH, HOME, or
         # any other parent process environment.  Worker is invoked by absolute
-        # path and receives only deterministic interpreter controls.
+        # path and receives only deterministic interpreter controls.  Single-
+        # threaded BLAS/OpenMP caps prevent virtual-memory arena explosion on
+        # multi-core POSIX hosts under RLIMIT_AS.
         clean_env = {
             "PYTHONIOENCODING": "utf-8",
             "PYTHONHASHSEED": "0",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
         }
         if sys.platform == "win32" and os.environ.get("SYSTEMROOT"):
             clean_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
@@ -382,17 +395,22 @@ class LocalPythonSandbox:
         elif os.name == "nt":
             creationflags = _CREATE_NO_WINDOW
 
+        subprocess_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": str(self.scratch_dir),
+            "env": clean_env,
+        }
+        if creationflags:
+            subprocess_kwargs["creationflags"] = creationflags
+
         process = None
         try:
             try:
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=str(self.scratch_dir),
-                    env=clean_env,
-                    creationflags=creationflags,
+                    **subprocess_kwargs,
                 )
             except OSError as exc:
                 return SandboxResult(False, error=f"Sandbox process failed: {exc}")

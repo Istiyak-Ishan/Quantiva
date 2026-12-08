@@ -429,7 +429,7 @@ test('FirstLaunchWizard completes onboarding with valid providers and zero retir
   await expect(modelInput).toBeVisible();
   const modelValue = await modelInput.inputValue();
   expect(modelValue).not.toContain('gemini-1.5-flash');
-  expect(modelValue).toBe('gemini-2.5-flash');
+  expect(modelValue).toBe('gemini-3.5-flash-lite');
 
   await page.getByPlaceholder(/Enter your AI Studio \(Gemini\) API key/i).fill('AIza-test-onboarding');
 

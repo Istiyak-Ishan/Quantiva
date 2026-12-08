@@ -13,9 +13,9 @@ import json
 import os
 import sys
 from ctypes import wintypes
-from pathlib import Path
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, NoReturn
 
 from app.security._sandbox_worker import (
     BLOCKED_ATTRIBUTES,
@@ -95,8 +95,18 @@ class _THREADENTRY32(ctypes.Structure):
     ]
 
 
+def _raise_win_error(code: int | None = None) -> NoReturn:
+    """Raise a Win32 error using the last Win32 error code when running on Windows."""
+    if sys.platform != "win32":
+        raise RuntimeError("_WindowsJobObject is only supported on Windows")
+    err = ctypes.get_last_error() if code is None else code
+    raise ctypes.WinError(err)
+
+
 def _get_kernel32() -> Any:
     """Return lazily configured ctypes kernel32 handle on Windows."""
+    if sys.platform != "win32":
+        raise RuntimeError("_get_kernel32 is only supported on Windows")
     global _kernel32_dll
     if _kernel32_dll is not None:
         return _kernel32_dll
@@ -144,6 +154,9 @@ def _get_kernel32() -> Any:
 class _WindowsJobObject:
     """Manages a Win32 Job Object with process-tree kill, process count, and RAM caps."""
 
+    _k32: Any
+    _handle: int | None
+
     def __init__(
         self,
         *,
@@ -160,8 +173,8 @@ class _WindowsJobObject:
         self._k32 = _get_kernel32()
         handle = self._k32.CreateJobObjectW(None, None)
         if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        self._handle: int | None = int(handle)
+            _raise_win_error()
+        self._handle = int(handle)
 
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = (
@@ -181,7 +194,7 @@ class _WindowsJobObject:
         if not ok:
             err = ctypes.get_last_error()
             self.close()
-            raise ctypes.WinError(err)
+            _raise_win_error(err)
 
     @property
     def handle(self) -> int | None:
@@ -197,11 +210,11 @@ class _WindowsJobObject:
             int(pid),
         )
         if not h_process:
-            raise ctypes.WinError(ctypes.get_last_error())
+            _raise_win_error()
         try:
             ok = self._k32.AssignProcessToJobObject(self._handle, h_process)
             if not ok:
-                raise ctypes.WinError(ctypes.get_last_error())
+                _raise_win_error()
         finally:
             self._k32.CloseHandle(h_process)
 
@@ -210,7 +223,7 @@ class _WindowsJobObject:
         snapshot = self._k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
         invalid_handle = wintypes.HANDLE(-1).value
         if not snapshot or snapshot == invalid_handle:
-            raise ctypes.WinError(ctypes.get_last_error())
+            _raise_win_error()
         try:
             entry = _THREADENTRY32()
             entry.dwSize = ctypes.sizeof(_THREADENTRY32)
@@ -393,7 +406,7 @@ class LocalPythonSandbox:
                     process.communicate(payload),
                     timeout=self.timeout_seconds,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 process.kill()
                 await process.wait()
                 return SandboxResult(
@@ -438,9 +451,9 @@ __all__ = [
     "BLOCKED_MODULES",
     "DEFAULT_MAX_MEMORY_MB",
     "DYNAMIC_ATTRIBUTE_CALLS",
-    "LocalPythonSandbox",
     "SAFE_MODULES",
     "SAFE_SUBMODULES",
+    "LocalPythonSandbox",
     "SandboxResult",
     "SandboxValidationError",
     "_WindowsJobObject",

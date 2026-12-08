@@ -1,9 +1,20 @@
 import asyncio
+import atexit
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import uuid
 import pytest
 import pytest_asyncio
+
+# Isolate pytest from the user's real %LOCALAPPDATA%/Quantiva workspace BEFORE
+# importing app.config / app.main so local test runs never pollute live data.
+if not os.environ.get("QUANTIVA_DATA_DIR"):
+    _pytest_data_dir = tempfile.mkdtemp(prefix="quantiva_pytest_data_")
+    os.environ["QUANTIVA_DATA_DIR"] = _pytest_data_dir
+    atexit.register(shutil.rmtree, _pytest_data_dir, True)
 from datetime import timedelta
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker

@@ -27,6 +27,7 @@ import asyncio
 import logging
 import os
 import shutil
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -75,6 +76,34 @@ PRESET_LOCAL_RERANKER_NAME = "Default Local Reranker"
 SAMPLE_RERANK_QUERY = "What was Q4 revenue growth?"
 SAMPLE_PASSAGE_RELEVANT = "Revenue grew 18% in Q4"
 SAMPLE_PASSAGE_IRRELEVANT = "The office cafeteria menu changed"
+
+
+def _ollama_binary_candidates() -> list[Path]:
+    """Return standard platform installation paths for the Ollama CLI binary."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe")
+        program_files = os.environ.get("ProgramFiles")
+        if program_files:
+            candidates.append(Path(program_files) / "Ollama" / "ollama.exe")
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path(os.sep, "Applications", "Ollama.app", "Contents", "Resources", "ollama"),
+                Path(os.sep, "opt", "homebrew", "bin", "ollama"),
+                Path(os.sep, "usr", "local", "bin", "ollama"),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                Path(os.sep, "usr", "local", "bin", "ollama"),
+                Path(os.sep, "usr", "bin", "ollama"),
+            ]
+        )
+    return candidates
 
 
 # ── Structured Result Dataclasses ─────────────────────────────────────────────
@@ -1427,11 +1456,12 @@ class ModelStudioService:
         self,
         base_url: str | None = None,
     ) -> OllamaDetectionResult:
-        """Detect whether Ollama is installed and running on Windows.
+        """Detect whether Ollama is installed and running on Windows, macOS, or Linux.
 
         Checks:
         1. http://127.0.0.1:11434 (or configured URL)
-        2. %LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe
+        2. Platform-standard install locations (%LOCALAPPDATA%/ProgramFiles on Windows,
+           /Applications/Ollama.app & Homebrew on macOS, /usr/local/bin & /usr/bin on Linux)
         3. shutil.which("ollama")
         """
         url = (base_url or getattr(self._settings, "OLLAMA_BASE_URL", "http://127.0.0.1:11434")).strip().rstrip("/")
@@ -1440,17 +1470,18 @@ class ModelStudioService:
         # 1. Check daemon responsiveness
         is_running = await manager.is_daemon_running()
 
-        # 2. Check standard Windows path
-        binary_path = None
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            standard_path = Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe"
-            if standard_path.is_file():
-                binary_path = str(standard_path)
+        # 2. Check standard platform paths
+        binary_path: str | None = None
+        for candidate in _ollama_binary_candidates():
+            if candidate.is_file():
+                binary_path = str(candidate)
+                break
 
         # 3. Check system PATH
         if not binary_path:
-            which_res = shutil.which("ollama") or shutil.which("ollama.exe")
+            which_res = shutil.which("ollama") or (
+                shutil.which("ollama.exe") if sys.platform == "win32" else None
+            )
             if which_res:
                 binary_path = which_res
 

@@ -52,6 +52,7 @@ def _bundled_tesseract_candidates() -> list[Path]:
                 exe_dir / "_internal" / "tesseract" / "tesseract.exe",
                 exe_dir / "_internal" / "tesseract" / "tesseract",
                 exe_dir / "tesseract" / "tesseract.exe",
+                exe_dir / "tesseract" / "tesseract",
                 exe_dir / "tesseract.exe",
             ]
         )
@@ -63,9 +64,11 @@ def _bundled_tesseract_candidates() -> list[Path]:
             backend_dir / "vendor" / "tesseract" / "tesseract.exe",
             backend_dir / "vendor" / "tesseract" / "tesseract",
             backend_dir / "bin" / "tesseract" / "tesseract.exe",
+            backend_dir / "bin" / "tesseract" / "tesseract",
             backend_dir / "bin" / "tesseract.exe",
             exe_dir / "tesseract.exe",
             exe_dir / "tesseract" / "tesseract.exe",
+            exe_dir / "tesseract" / "tesseract",
         ]
     )
 
@@ -85,6 +88,20 @@ def _bundled_tesseract_candidates() -> list[Path]:
                 / "tesseract.exe",
             ]
         )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path(os.sep, "opt", "homebrew", "bin", "tesseract"),
+                Path(os.sep, "usr", "local", "bin", "tesseract"),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                Path(os.sep, "usr", "local", "bin", "tesseract"),
+                Path(os.sep, "usr", "bin", "tesseract"),
+            ]
+        )
 
     for variable in ("QUANTIVA_TESSERACT_CMD", "TESSERACT_CMD"):
         configured = os.environ.get(variable)
@@ -102,6 +119,7 @@ def _resolve_tessdata_dir(executable: Path | str | None) -> Path | None:
             [
                 exe_path.parent / "tessdata",
                 exe_path.parent.parent / "tessdata",
+                exe_path.parent.parent / "share" / "tessdata",
             ]
         )
     if getattr(sys, "frozen", False):

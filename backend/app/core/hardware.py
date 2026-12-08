@@ -192,6 +192,7 @@ def _detect_gpus_nvidia_smi() -> list[GPUInfo]:
     smi_path = shutil.which("nvidia-smi")
     if not smi_path:
         return []
+    creationflags = 0x08000000 if sys.platform == "win32" else 0
     try:
         result = subprocess.run(
             [
@@ -202,7 +203,7 @@ def _detect_gpus_nvidia_smi() -> list[GPUInfo]:
             capture_output=True,
             text=True,
             timeout=8,
-            creationflags=_CREATE_NO_WINDOW,  # No black cmd window on Windows
+            creationflags=creationflags,  # No black cmd window on Windows
         )
         if result.returncode != 0:
             return []
@@ -243,6 +244,47 @@ def _detect_gpus_torch() -> list[GPUInfo]:
         return gpus
     except Exception:
         return []
+
+
+def _is_mps_available() -> bool:
+    """Safely probe whether PyTorch Metal Performance Shaders (MPS) is available."""
+    try:
+        import torch  # type: ignore[import-untyped]
+
+        mps = getattr(torch.backends, "mps", None)
+        return bool(mps is not None and mps.is_available())
+    except Exception:
+        return False
+
+
+def _detect_gpus_apple_silicon(
+    ram_total_gb: float,
+    ram_available_gb: float = 0.0,
+) -> list[GPUInfo]:
+    """Detect macOS Apple Silicon (arm64) MPS / Unified Memory GPU capabilities."""
+    if sys.platform != "darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
+        return []
+
+    mps_available = _is_mps_available()
+    # macOS Metal recommendedMaxWorkingSetSize exposes ~75% of Unified Memory to the GPU.
+    vram_total_mb = max(0, int(round(ram_total_gb * 1024 * 0.75)))
+    vram_free_mb = (
+        max(0, int(round(ram_available_gb * 1024 * 0.75)))
+        if ram_available_gb > 0
+        else None
+    )
+    gpu_name = (
+        "Apple Silicon GPU (MPS / Unified Memory)"
+        if mps_available
+        else "Apple Silicon GPU (Unified Memory)"
+    )
+    return [
+        GPUInfo(
+            name=gpu_name,
+            vram_total_mb=vram_total_mb,
+            vram_free_mb=vram_free_mb,
+        )
+    ]
 
 
 def _get_cpu_model() -> str:
@@ -320,12 +362,17 @@ class HardwareInspector:
             disk_free_gb = 0.0
             errors.append(f"Disk detection failed: {exc}")
 
-        # GPU — try nvidia-smi first, fall back to torch
+        # GPU — try nvidia-smi first, fall back to torch CUDA, then Apple Silicon
         gpus: list[GPUInfo] = []
         try:
             gpus = _detect_gpus_nvidia_smi()
             if not gpus:
                 gpus = _detect_gpus_torch()
+            if not gpus:
+                gpus = _detect_gpus_apple_silicon(
+                    ram_total_gb=ram_total_gb,
+                    ram_available_gb=ram_available_gb,
+                )
         except Exception as exc:
             errors.append(f"GPU detection failed: {exc}")
 

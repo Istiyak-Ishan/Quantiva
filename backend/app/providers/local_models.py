@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+import platformdirs
+
 MODELS_DIRNAME = "models"
 EMBEDDINGS_SUBDIR = "embeddings"
 RERANKERS_SUBDIR = "rerankers"
@@ -35,11 +37,11 @@ def quantiva_data_dir() -> Path:
 
     configured = getattr(settings, "QUANTIVA_DATA_DIR", None)
     if configured:
-        return Path(configured)
-    base = os.environ.get("LOCALAPPDATA")
-    if base:
-        return Path(base) / "Quantiva"
-    return Path.home() / ".quantiva"
+        return Path(configured).expanduser()
+    env_configured = os.environ.get("QUANTIVA_DATA_DIR", "").strip()
+    if env_configured:
+        return Path(env_configured).expanduser()
+    return Path(platformdirs.user_data_dir("Quantiva", appauthor=False))
 
 
 def model_cache_dir(kind: str, configured: str | Path | None = None) -> Path:

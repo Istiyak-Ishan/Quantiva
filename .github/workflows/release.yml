@@ -83,13 +83,13 @@ jobs:
 
       - name: Build Tauri 2 Windows NSIS installer (signed)
         if: env.TAURI_SIGNING_PRIVATE_KEY != ''
-        working-directory: frontend
         shell: pwsh
         run: |
           $overridePath = Join-Path (Get-Location) "tauri-release-override.json"
           '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Encoding utf8 $overridePath
           try {
             npx --yes @tauri-apps/cli@2 build --bundles nsis --config $overridePath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $overridePath
@@ -97,13 +97,13 @@ jobs:
 
       - name: Build Tauri 2 Windows NSIS installer (unsigned)
         if: env.TAURI_SIGNING_PRIVATE_KEY == ''
-        working-directory: frontend
         shell: pwsh
         run: |
           $overridePath = Join-Path (Get-Location) "tauri-release-override.json"
           '{"build":{"beforeBuildCommand":""}}' | Set-Content -Encoding utf8 $overridePath
           try {
             npx --yes @tauri-apps/cli@2 build --bundles nsis --config $overridePath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $overridePath

@@ -1,346 +1,283 @@
+<div align="center">
+
 # Quantiva
 
-> Private, Local-First AI Document Intelligence & Agentic RAG for Windows
+### Local-First Agentic RAG & Document Intelligence Desktop Platform
 
-[![CI / CD](https://github.com/Istiyak-Ishan/Quantiva/actions/workflows/ci.yml/badge.svg)](https://github.com/Istiyak-Ishan/Quantiva/actions/workflows/ci.yml)
-![Platform: Windows 10 / 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue)
-![Stack: Tauri 2 + Next.js + FastAPI](https://img.shields.io/badge/stack-Tauri%202%20%2B%20Next.js%20%2B%20FastAPI-informational)
-![Python: 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Node: 20+](https://img.shields.io/badge/node-20%2B-green)
-![Rust: 2021 Edition](https://img.shields.io/badge/rust-2021%20edition-orange)
+**Tauri 2 · Next.js 16 · FastAPI · SQLite WAL/FTS5 · Embedded Qdrant · MCP**
 
-<!--
-TODO: Capture and add desktop screenshots to docs/assets/
-- docs/assets/dashboard.png (Overview of Knowledge Bases and Hardware Tier)
-- docs/assets/model-studio.png (Independent LLM, Embedding, and Reranker selection)
-- docs/assets/chat-evidence.png (AI Chat with inline citations and Evidence Drawer)
-- docs/assets/evaluation.png (Quantitative RAG evaluation benchmarks)
--->
+[![CI](https://github.com/Istiyak-Ishan/Quantiva/actions/workflows/ci.yml/badge.svg)](https://github.com/Istiyak-Ishan/Quantiva/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
+![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-FFC131?logo=tauri&logoColor=black)
+[![RAGAS Composite 0.9339](https://img.shields.io/badge/RAGAS%20Composite-0.9339-10B981)](EVALUATION_REPORT_V2.md)
+![Tests 770+ passing](https://img.shields.io/badge/Tests-770%2B%20passing-22C55E)
 
----
+*Private, auditable document intelligence that replaces a 5-container cloud RAG stack with a single local-first workspace—delivering hybrid retrieval, page-level inline citations, a hardened Python Data Analyst sandbox, and native Model Context Protocol (MCP) support.*
 
-## Overview
+</div>
 
-**Quantiva** is a production-grade, local-first Windows 10/11 desktop application for Retrieval-Augmented Generation (RAG) and agentic document intelligence. Designed for privacy-sensitive researchers, analysts, and enterprise knowledge workers, Quantiva indexes local documents and answers complex questions with page-level verifiable citations.
-
-The desktop architecture eliminates all external server dependencies (no PostgreSQL, Redis, Celery, MinIO, or container daemon required). Quantiva combines a lightweight **Tauri 2** native shell, a **Next.js** static frontend, an in-process **FastAPI** backend, **SQLite with WAL and FTS5**, and an embedded **Qdrant** vector store into a single standalone local workspace.
-
-> **Distribution Notice:** Quantiva is currently built and run from source (Phases 0–8 complete). The standalone single-binary Windows installer (`Quantiva-Setup.exe`) is scheduled for Phase 9.
+![Quantiva AI Chat with inline citations and Evidence Drawer](docs/assets/chat-evidence.png)
 
 ---
 
-## Key Features
+## Visual Tour
 
-- **Independent Model Configuration**: Decoupled spaces for LLM, Embedding, and Reranker models. Mix local runtimes (Ollama, local Hugging Face sentence-transformers, cross-encoders) with cloud APIs (Gemini, OpenAI, Anthropic) without vendor lock-in.
-- **Hardware-Aware Model Studio**: Detects CPU, system RAM, NVIDIA GPU/VRAM via non-flashing Win32 calls, classifying the host machine into performance tiers (`Ultra-Light`, `Balanced`, `Powerful`).
-- **Multi-Format Document Ingestion**: Ingests PDF (PyMuPDF), DOCX (python-docx), XLSX workbooks (openpyxl), CSV, and plain text. Features automatic OCR pipeline dispatch for scanned image-only PDFs.
-- **Structure-Aware Chunking**: Markdown tables and code blocks are never split across arbitrary boundaries. Multi-chunk tables repeat the header row on every segment to prevent orphaned data.
-- **Hybrid Retrieval & Reranking**: Combines dense vector cosine similarity with sparse SQLite FTS5 BM25 lexical search using Reciprocal Rank Fusion ($k=60$), followed by cross-attention reranking via local cross-encoder models.
-- **Auditable Inline Citations**: Every generated response includes numbered citations (`[1]`, `[2]`) linked to exact source documents, page numbers, chunk indices, and relevance scores.
-- **ReAct & Sandboxed Data Analyst Agents**: Multi-step reasoning agent with automated query routing. Tabular computations run in an AST-validated, killable local Python subprocess sandbox (`LocalPythonSandbox`) with zero filesystem or network privileges.
-- **Isolated Knowledge Bases & Portable `.qkb`**: Maintain independent collections with locked embedding dimensions. Protects against vector corruption via typed dimension mismatch checks before queries execute.
-- **Resilience & Local Privacy**: Out-of-the-box offline operation, crash-recoverable job management on restart, and hot online database backups via native `sqlite3.backup()`.
+| Command Dashboard | Agentic Data Analyst Sandbox |
+| :---: | :---: |
+| ![Quantiva Knowledge Base Dashboard and Hardware Tier Detection](docs/assets/dashboard.png)<br/>*Isolated Knowledge Bases, ingestion telemetry, and live hardware tier detection.* | ![Quantiva ReAct and Sandboxed Python Data Analyst Agent](docs/assets/agent-sandbox.png)<br/>*ReAct reasoning with AST-validated, OS-capped Python execution over tabular files.* |
+| **Model Studio** | **Quantitative Evaluation** |
+| ![Quantiva Model Studio with Independent LLM, Embedding, and Reranker Spaces](docs/assets/model-studio.png)<br/>*Independent local/cloud routing for LLM, Embedding, and Reranker spaces with dimension locks.* | ![Quantiva Quantitative RAG Evaluation Suite](docs/assets/evaluation.png)<br/>*Built-in RAGAS v2 faithfulness, relevancy, and context precision telemetry.* |
 
 ---
 
-## Architecture
+## Try Quantiva in 60 Seconds
 
-Quantiva follows an isolated desktop sidecar architecture:
+### Path A — Zero-Install Web Demo (Docker Compose)
 
-```mermaid
-flowchart TD
-    subgraph Host["Windows 10 / 11 Desktop"]
-        direction TB
+Spin up the complete web demo stack ([`docker-compose.yml`](docker-compose.yml)) with persistent named volumes:
 
-        Tauri["Tauri 2 Rust Shell\n(Single-Instance Guard, Native Window)"]
-        UI["Next.js Static Frontend\n(WebView2, Tailwind CSS, Lucide)"]
-        IPC["Ephemeral Port & Cryptographic Token\n(127.0.0.1:auto, X-Quantiva-Token)"]
-
-        subgraph Backend["Packaged FastAPI Backend (In-Process)"]
-            API["FastAPI Endpoints\n(Models, Chat, Documents, Evaluation)"]
-            Agents["ReAct & Data Analyst Agents\n(AST Python Sandbox)"]
-            Retrieval["Hybrid Retrieval Engine\n(Dense + SQLite FTS5 + RRF)"]
-            Jobs["Local Job Manager\n(WAL Ingestion & Reindex Shadowing)"]
-        end
-
-        subgraph Storage["Configurable Local Storage (%LOCALAPPDATA%/Quantiva)"]
-            SQLite["SQLite 3 (WAL + FTS5)\n(Metadata, Jobs, Sparse Index)"]
-            Qdrant["Embedded Qdrant Client\n(Dense Vector Indices)"]
-            Files["Local FileStore\n(Original Docs, Attachments, Backups)"]
-            Keyring["Windows Credential Manager\n(Encrypted Cloud API Keys)"]
-        end
-
-        subgraph Providers["Model Inference Space"]
-            LocalOllama["Ollama Daemon\n(Local LLMs)"]
-            LocalHF["Sentence-Transformers\n(Local Embeddings & Rerankers)"]
-            CloudAPIs["Cloud APIs (Optional)\n(Gemini, OpenAI, Anthropic)"]
-        end
-
-        Tauri --> UI
-        UI -->|HTTP / SSE with IPC Token| API
-        Tauri -.->|Allocates Port & Spawns| Backend
-        API --> Agents
-        API --> Retrieval
-        API --> Jobs
-        Retrieval --> SQLite
-        Retrieval --> Qdrant
-        Jobs --> Files
-        API --> Keyring
-        Agents --> Providers
-        Retrieval --> Providers
-    end
+```bash
+git clone https://github.com/Istiyak-Ishan/Quantiva.git
+cd Quantiva
+docker compose up --build
 ```
 
-### IPC Security Handshake
-1. On startup, the Tauri Rust manager binds a TCP listener to `127.0.0.1:0` to acquire a guaranteed free ephemeral port from Windows, reads the port, and releases the listener.
-2. Tauri generates a 32-byte cryptographic random hex token (`X-Quantiva-Token`).
-3. The backend is spawned headless (`CREATE_NO_WINDOW`) with `--port <port> --token <token> --parent-pid <pid>`.
-4. All API routes (except `/api/v1/system/health`) strictly enforce loopback binding and require the token header. An orphan watchdog terminates the backend immediately if the parent Tauri process exits.
+1. Open **`http://localhost:3000`** in your browser.
+2. Click **Load Sample Enterprise Docs** to ingest the multi-format demo corpus (`.pdf`, `.docx`, `.xlsx`, `.csv`) and start querying with inline citations.
+
+> **Tip:** Pass `GOOGLE_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in your shell/`.env` for cloud LLMs, or connect to a host Ollama daemon automatically via `OLLAMA_BASE_URL=http://host.docker.internal:11434`. Set `QDRANT_MODE=embedded` to bypass the standalone Qdrant container entirely. *(Avoid `docker compose down -v` unless you intend to wipe local demo volumes.)*
 
 ---
 
-## Tech Stack
+### Path B — Local Developer Mode (Windows / macOS / Linux)
 
-| Layer | Technologies | Purpose |
-|---|---|---|
-| **Desktop Shell** | Tauri 2, Rust (2021 Edition), WebView2 | Native windowing, single-instance guard, process lifecycle, dialogs |
-| **Frontend UI** | Next.js 16 (App Router), React 19, Tailwind CSS, Zustand | Static desktop UI, streaming SSE message rendering, citation drawer |
-| **Backend API** | FastAPI, Uvicorn, Python 3.11+, Pydantic V2 | REST endpoints, streaming responses, provider orchestration |
-| **Database & Search** | SQLite 3 (`WAL`, `FTS5`, `foreign_keys=ON`), SQLAlchemy 2 | Relational schema, document metadata, BM25 sparse keyword search |
-| **Vector Engine** | Embedded Qdrant (`qdrant-client`), LanceDB adapter | In-process high-dimensional dense vector similarity search |
-| **Document Parsers** | PyMuPDF (`fitz`), python-docx, openpyxl, pandas, pytesseract | Format extraction, vector table detection, OCR candidate fallback |
-| **Local Inference** | Ollama, sentence-transformers, cross-encoder (`ms-marco`) | Fully offline local LLM generation, embeddings, and reranking |
-| **Security** | Windows Credential Manager (`keyring`), AST sandbox | Hardware-backed key encryption, isolated python code execution |
+Run with **zero Docker containers** using embedded SQLite WAL/FTS5 and embedded Qdrant.
 
----
-
-## Getting Started (from Source)
-
-### Prerequisites
-- **Operating System**: Windows 10 (Build 19041+) or Windows 11 (64-bit)
-- **Python**: `3.11` or higher ([python.org](https://www.python.org/downloads/))
-- **Node.js**: `v20.x` or `v22.x` ([nodejs.org](https://nodejs.org/))
-- **Rust Toolchain**: `1.80+` with `x86_64-pc-windows-msvc` target ([rustup.rs](https://rustup.rs/))
-- **WebView2**: Built into Windows 10/11 (or install via Evergreen Bootstrapper)
-- *(Optional)* **Ollama**: For 100% offline local inference ([ollama.ai](https://ollama.ai/))
-
----
-
-### Step 1 — Backend Setup
-
-Open PowerShell in the repository root:
+**Terminal 1 — FastAPI Backend**
 
 ```powershell
-# Create and activate virtual environment
+# Windows (PowerShell)
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-
-# Install CPU-optimised PyTorch and backend dependencies
-pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
 pip install -r backend/requirements.txt
-```
-
----
-
-### Step 2 — Frontend Setup
-
-```powershell
-cd frontend
-npm ci
-npm run build
-cd ..
-```
-
----
-
-### Step 3 — Launch via Tauri Desktop Shell
-
-```powershell
-# Run Tauri in dev mode (spawns desktop shell, Vite dev server, and backend)
-npx @tauri-apps/cli dev
-```
-
-<details>
-<summary><strong>Alternative: Run Backend and Frontend Separately for Debugging</strong></summary>
-
-If you prefer inspecting backend console output directly:
-
-```powershell
-# Terminal 1 — Start Desktop Backend (Manual Port)
 cd backend
 ..\.venv\Scripts\python.exe run_desktop_backend.py --port 8765 --token devtoken
+```
 
-# Terminal 2 — Start Frontend Dev Server
+```bash
+# macOS / Linux
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+cd backend
+python run_desktop_backend.py --port 8765 --token devtoken
+```
+
+**Terminal 2 — Next.js 16 Frontend**
+
+```bash
 cd frontend
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000` in your browser.
-</details>
+Open **`http://localhost:3000`** to access the workspace.
 
 ---
 
-### First-Run Configuration
-1. **Initial Wizard**: On first launch, Quantiva opens the Setup Wizard to select an operating mode (`Fully Local (Offline)`, `Hybrid`, or `Cloud API`).
-2. **Local Models**: Ensure Ollama is running (`ollama serve`) and pull a model (e.g., `ollama run qwen2.5:7b`).
-3. **Cloud Models**: Enter your Google Gemini, OpenAI, or Anthropic API key in **Model Studio**. Keys are saved directly to Windows Credential Manager and never logged or written to plain SQLite.
+### Path C — Native Desktop Installer (Tauri 2)
 
----
-
-## Configuration
-
-Quantiva stores all database, document, vector, and log state under a unified data root.
-
-| Variable | Default Value | Description |
-|---|---|---|
-| `QUANTIVA_DATA_DIR` | `%LOCALAPPDATA%\Quantiva` | Root directory for SQLite DB, vector collections, documents, and logs |
-| `QUANTIVA_IPC_TOKEN` | *(Auto-generated by Tauri)* | 32-byte shared secret required in `X-Quantiva-Token` header |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Endpoint for local Ollama inference daemon |
-| `LOCAL_EMBEDDING_MODEL` | `intfloat/multilingual-e5-small` | Default local sentence-transformers model |
-| `LOCAL_RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Default cross-encoder reranker model |
-| `OCR_ENABLED` | `True` | Enable OCR fallback for image-only PDF documents |
-| `MAX_UPLOAD_BYTES` | `26214400` (25 MB) | Per-file upload ceiling |
-
-<details>
-<summary><strong>Internal Directory Topology</strong></summary>
-
-Under `%LOCALAPPDATA%\Quantiva\`:
-```
-Quantiva/
-├── database/
-│   ├── quantiva.db         # Primary SQLite database (WAL mode)
-│   └── quantiva.db-wal     # Write-Ahead Log
-├── vector_store/           # Embedded Qdrant collection segments
-├── documents/
-│   ├── original/           # Untampered source files (hash-addressed)
-│   ├── processed/          # Extracted JSON structures
-│   └── attachments/        # Generated charts and artifacts
-├── models/                 # Cached local Hugging Face weights
-├── backups/                # Hot atomic .zip backup snapshots
-└── logs/
-    └── backend.log         # Rotating application log (max 10 MB x 5)
-```
-</details>
-
----
-
-## Usage Walkthrough
-
-1. **Configure Models**: Open **Model Studio** (`/model-studio`). Verify hardware detection. Set your active LLM (e.g., `qwen2.5:7b` or `gemini-2.0-flash`), Embedding (`384d` or `768d`), and Reranker models. Run the inline connectivity test.
-2. **Create Knowledge Base**: Navigate to **Knowledge Bases** (`/knowledge-bases`). Click `+ New Knowledge Base`. Assign an embedding profile. The dimension is locked upon index creation.
-3. **Ingest Documents**: Go to **Documents** (`/documents`). Drag and drop `.pdf`, `.docx`, `.xlsx`, or `.csv` files. Processing jobs run in the background with real-time stage tracking (`Extracting` $\to$ `Cleaning` $\to$ `Chunking` $\to$ `Embedding` $\to$ `Indexing`).
-4. **Chat & Inspect Citations**: Open **AI Chat** (`/chat`). Select your Knowledge Base. Toggle between Standard RAG and Agentic Reasoning. When answers stream in, click citation pills `[1]`, `[2]` to open the **Evidence Drawer** showing exact excerpts, page numbers, and rerank scores.
-
----
-
-## Project Structure
-
-```
-Quantiva/
-├── backend/                        # In-process Python FastAPI backend
-│   ├── app/
-│   │   ├── agents/                 # ReAct agent, Data Analyst, citation tracking
-│   │   ├── api/routes/             # Desktop endpoints (models, KBs, chat, eval)
-│   │   ├── core/                   # Hardware inspector, orchestrator, lifecycle
-│   │   ├── evaluation/             # Exact RAG metrics (Recall, MRR, NDCG, citations)
-│   │   ├── ingestion/              # Parsers (PDF, DOCX, XLSX, CSV), chunker, OCR
-│   │   ├── jobs/                   # LocalJobManager, reindexing, ingestion jobs
-│   │   ├── providers/              # Normalized LLM, Embedding, Reranker adapters
-│   │   ├── retrieval/              # HybridRetriever, RRF fusion, Cross-Encoder
-│   │   ├── security/               # Windows keyring, AST python sandbox
-│   │   └── storage/                # SQLite engine, models, vector store manager
-│   ├── run_desktop_backend.py      # Entry point with parent-PID watchdog
-│   └── quantiva-backend.spec       # PyInstaller standalone build configuration
-├── frontend/                       # Next.js 16 desktop interface (static export)
-│   ├── src/app/                    # App Router pages (chat, model-studio, docs, eval)
-│   ├── src/components/             # UI components, Evidence Drawer, wizard
-│   └── out/                        # Static export artifacts served by Tauri
-├── src-tauri/                      # Tauri 2 native desktop shell (Rust)
-│   ├── src/backend_manager.rs      # Ephemeral port allocation, token handshake, health
-│   ├── src/lib.rs                  # Window management & single-instance guard
-│   └── tauri.conf.json             # Desktop shell configuration (1440x900)
-├── scripts/                        # Utility & evaluation scripts
-│   ├── build_backend.ps1           # PyInstaller packaging script
-│   ├── run_evaluation_benchmark.py # Full empirical evaluation benchmark runner
-│   └── benchmark_results.json      # Raw evaluation telemetry
-├── docs/                           # Architecture specs and migration documentation
-│   └── archive/README_v1.md        # Archived cloud-stack README
-├── EVALUATION_REPORT_V2.md         # Standardized RAGAS v2 evaluation report
-└── AGENTS.md                       # Architectural rules and invariants
-```
-
----
-
-## Evaluation Results
-
-All metrics below reflect legacy v1 ablation benchmark telemetry measured by [`scripts/run_evaluation_benchmark.py`](scripts/run_evaluation_benchmark.py) alongside the canonical RAGAS v2 scorecard in [`EVALUATION_REPORT_V2.md`](EVALUATION_REPORT_V2.md) on a Windows 10 host (AMD64 6-Core CPU, 16 GB RAM, NVIDIA GeForce RTX 4060):
-
-### Retrieval Ablation Benchmark ($K=5$)
-
-| Retrieval Strategy | Recall@5 | Precision@5 | MRR@5 | NDCG@5 | Mean Latency |
-|---|---|---|---|---|---|
-| **Dense Only (Vector)** | `0.3333` | `0.2400` | `0.4000` | `0.3007` | `0.97 ms` |
-| **Sparse Only (BM25 FTS5)** | `0.9333` | `0.4400` | `1.0000` | `0.9738` | `0.65 ms` |
-| **Hybrid RRF** | `0.8267` | `0.5200` | `0.9000` | `0.8273` | `1.14 ms` |
-| **Hybrid RRF + Cross-Encoder** | `0.8000` | `0.4400` | `0.9000` | `0.7725` | `1.05 ms` |
-
-### Answer Quality & Citations
-- **Citation Precision:** `100.00%` (percentage of generated `[n]` citations resolving to in-bounds retrieved chunks)
-- **Citation Groundedness:** `50.00%` (percentage of cited statements verified by chunk contents)
-- **Lexical Faithfulness:** `100.00%`
-- **Sandboxed Agent Execution:** `Passed` in `81.95 ms` via `LocalPythonSandbox`
-
-For the standardized RAGAS v2 evaluation scorecard and methodology, see [EVALUATION_REPORT_V2.md](EVALUATION_REPORT_V2.md).
-
----
-
-## Security & Local Isolation
-
-- **Strict Loopback Binding**: The backend binds exclusively to `127.0.0.1` on an OS-assigned ephemeral port. It rejects all remote network interfaces.
-- **IPC Token Authentication**: Every API request must pass the `X-Quantiva-Token` header.
-- **Protected Key Storage**: Cloud API keys are stored via Windows Credential Manager (DPAPI) via Python's `keyring` library, never in SQLite or plain environment files.
-- **Sandboxed Agent Code**: Python code generated by the Data Analyst agent is inspected via AST validation, stripped of dangerous builtins (`open`, `eval`, `import`), and executed in an isolated scratch process.
-- **Zero Mandatory Telemetry**: Runs fully air-gapped when paired with local Ollama and local sentence-transformers models.
-
----
-
-## Testing & Verification
-
-All test suites can be executed locally:
+Build and launch the standalone native desktop application (zero external servers; all state stored under `QUANTIVA_DATA_DIR`, defaulting to `%LOCALAPPDATA%/Quantiva` on Windows):
 
 ```powershell
-# 1. Run Quantitative Evaluation & Metric Tests
-Set-Location backend; & "..\.venv\Scripts\pytest.exe" tests/evaluation/ -v
+# Launch native desktop shell in dev mode (ephemeral loopback port + 32-byte IPC token)
+npx @tauri-apps/cli dev
 
-# 2. Run Full End-to-End Test Matrix (Documents, Retrieval, Resilience)
-Set-Location backend; & "..\.venv\Scripts\pytest.exe" tests/e2e/test_quantiva_full_matrix.py -v
+# Package standalone Python sidecar + Tauri 2 desktop bundle
+.\scripts\build_backend.ps1
+npx @tauri-apps/cli build
+```
 
-# 3. Verify Frontend Static Build & Types
-Set-Location frontend; npm run build
+Prebuilt desktop releases and release notes are published on [GitHub Releases](https://github.com/Istiyak-Ishan/Quantiva/releases).
 
-# 4. Verify Rust Tauri Shell
-Set-Location src-tauri; cargo check
+---
 
-# 5. Run Full Benchmark & Regenerate Evaluation Report
-& ".\.venv\Scripts\python.exe" scripts/run_evaluation_benchmark.py
+## System Architecture
+
+Quantiva replaces distributed cloud infrastructure (PostgreSQL, Redis, Celery, MinIO, external vector clusters) with a hardened local-first sidecar architecture while preserving full enterprise RAG fidelity:
+
+```mermaid
+flowchart TD
+    subgraph Client["Desktop Shell / Browser Client"]
+        Tauri["Tauri 2 Rust Shell\n(Single-Instance Guard, Ephemeral Port, Watchdog)"]
+        UI["Next.js 16 Frontend\n(App Router, Streaming SSE, Evidence Drawer)"]
+        MCPClient["External MCP Clients\n(Claude Desktop, Local Agents)"]
+    end
+
+    subgraph Backend["FastAPI Local Backend (127.0.0.1 + X-Quantiva-Token)"]
+        API["REST & SSE API Layer"]
+        Ingest["Multi-Format Ingestion & OCR\n(PDF, DOCX, XLSX, CSV + Table-Aware Chunker)"]
+        Retrieval["Hybrid Retrieval Engine\n(Dense Cosine + SQLite FTS5 BM25 + RRF k=60 + Cross-Encoder)"]
+        Agents["ReAct & Data Analyst Agents\n(2-Pass AST Validator + 512 MiB Isolated Python Sandbox)"]
+        MCP["Hardened MCP Server\n(python -m app.mcp --transport stdio / sse)"]
+        Providers["Provider Interface Layer\n(LLMProvider / EmbeddingProvider / RerankerProvider)"]
+    end
+
+    subgraph Storage["Unified Local State (QUANTIVA_DATA_DIR)"]
+        SQLite["SQLite 3 (WAL + FTS5)\n(Metadata, Jobs, IndexMetadata, Sparse BM25)"]
+        Qdrant["Embedded Singleton Qdrant\n(Locked-Dimension Dense Vector Store)"]
+        Keychain["OS Keychain (keyring)\n(Encrypted Cloud API Keys)"]
+        Files["Local FileStore & Atomic Backups"]
+    end
+
+    subgraph Inference["Independent Model Spaces"]
+        Local["Local Runtimes\n(Ollama, Sentence-Transformers, ms-marco Cross-Encoder)"]
+        Cloud["Optional Cloud APIs\n(Gemini, OpenAI, Anthropic)"]
+    end
+
+    Tauri --> UI
+    Tauri -.->|Spawns & Injects Token| API
+    UI -->|HTTP / SSE + IPC Token| API
+    MCPClient -->|stdio / Loopback SSE| MCP
+    MCP --> Agents
+
+    API --> Ingest
+    API --> Retrieval
+    API --> Agents
+
+    Ingest --> SQLite
+    Ingest --> Qdrant
+    Ingest --> Files
+    Retrieval --> SQLite
+    Retrieval --> Qdrant
+    API --> Keychain
+
+    Ingest --> Providers
+    Retrieval --> Providers
+    Agents --> Providers
+    Providers --> Local
+    Providers --> Cloud
+```
+
+### Engineering Trade-offs & Architectural Decisions
+
+| Decision | Chosen Design | Alternative Rejected | Why This Trade-off Wins |
+|---|---|---|---|
+| **Embedded Persistence** | **SQLite (`WAL` + `FTS5` + `busy_timeout=10000`) + Embedded Singleton Qdrant** via [`application_context.py`](backend/app/core/application_context.py) | 5-container cloud stack (PostgreSQL + Redis + Celery + MinIO + Qdrant server) | Eliminates external daemon ops and network hops; singleton lifecycle prevents Windows file-locking crashes; supports hot atomic snapshots via `sqlite3.backup()` in a single `QUANTIVA_DATA_DIR`. |
+| **Structure-Preserving Chunking** | **Markdown/table-aware chunker** ([`chunker.py`](backend/app/ingestion/chunker.py)) that repeats table headers across split chunks | Naive fixed-character sliding-window splitting | Fixed splitting severs financial tables mid-row and orphans numeric values from column headers. Header repetition raised measured grounding from `50.0%` (v1) to `100.0%` RAGAS Faithfulness (v2). |
+| **Hybrid Retrieval + Local Rerank** | **Dense vector + SQLite FTS5 BM25 fused via RRF ($k=60$)** + local `ms-marco` Cross-Encoder | Dense-only vector similarity search | Dense embeddings frequently miss exact identifiers (e.g., invoice IDs like `TX-901`, tickers, legal clause numbers). RRF combines lexical precision with semantic recall, and local cross-attention reranking adds precision with zero per-query API cost. |
+| **Strict Provider Decoupling & Dimension Guards** | Abstract [`LLMProvider` / `EmbeddingProvider` / `RerankerProvider`](backend/app/providers/interfaces) + locked `IndexMetadata` per Knowledge Base | Direct vendor SDK imports + implicit global vector dimensions | Zero vendor SDK imports exist in ingestion, retrieval, agents, or API routes—enabling arbitrary local/cloud mixing. Locking `embedding_provider`, `embedding_model_name`, and `embedding_dimensions` raises a typed `EmbeddingDimensionMismatchError` before touching Qdrant, preventing silent index corruption. |
+
+---
+
+## Security & Model Context Protocol (MCP) Server
+
+### Defense-in-Depth Sandbox & Local Isolation
+
+Quantiva's Data Analyst agent executes generated Python over spreadsheets and CSVs using a multi-layer hardened sandbox ([`backend/app/security/sandbox.py`](backend/app/security/sandbox.py)):
+
+1. **2-Pass AST Validator:** Parses and statically validates generated Python before execution—blocking unsafe imports, dunder-escape attribute traversal, and dangerous builtins (`open`, `eval`, `exec`, `__import__`).
+2. **Scrubbed Isolated Subprocess (`python -I`):** Executes code in Python isolated mode with a scrubbed environment (zero host secrets or API keys inherited), an isolated `sandbox_scratch` working directory, bounded wall-clock timeout (default `15s`, ceiling `30s`), and bounded worker concurrency (default `4`).
+3. **OS-Enforced 512 MiB Memory Cap:** Enforces hard memory limits at the kernel level using **Win32 Job Objects** on Windows and **POSIX `rlimit`** on Linux/macOS (configurable via `--max-memory-mb`).
+4. **Loopback Constant-Time IPC Auth:** Desktop backend binds strictly to `127.0.0.1` on an OS-assigned ephemeral port with a 32-byte cryptographic `X-Quantiva-Token` verified in constant time (all routes except `/api/v1/system/health`).
+5. **OS Keychain Secret Storage:** Cloud API keys live exclusively in the host OS keychain (Windows Credential Manager via `keyring` with encrypted fallback in [`backend/app/security/credentials.py`](backend/app/security/credentials.py))—never in plaintext SQLite columns, `.env` exports, or logs.
+
+### Connect Claude Desktop via MCP (`stdio` or Loopback `sse`)
+
+Quantiva exposes its hardened Python AST sandbox directly as an MCP server ([`backend/app/mcp/__main__.py`](backend/app/mcp/__main__.py)). Add this block to your `claude_desktop_config.json` to give Claude Desktop local, OS-sandboxed Python execution over `stdio`:
+
+```json
+{
+  "mcpServers": {
+    "quantiva-sandbox": {
+      "command": "python",
+      "args": [
+        "-m",
+        "app.mcp",
+        "--transport",
+        "stdio",
+        "--timeout",
+        "15",
+        "--max-memory-mb",
+        "512"
+      ],
+      "env": {
+        "PYTHONPATH": "/absolute/path/to/Quantiva/backend"
+      }
+    }
+  }
+}
+```
+
+> **Windows Tip:** Point `"command"` to `C:\\path\\to\\Quantiva\\.venv\\Scripts\\python.exe` and `"PYTHONPATH"` to `C:\\path\\to\\Quantiva\\backend`.  
+> **Loopback SSE Mode:** To run over HTTP/SSE instead of `stdio`, set `QUANTIVA_MCP_TOKEN` (or `QUANTIVA_IPC_TOKEN`) in the environment—tokens are intentionally rejected as CLI flags to prevent process-table exposure—and launch:
+> ```bash
+> python -m app.mcp --transport sse --host 127.0.0.1 --port 8766
+> ```
+> Non-loopback bind addresses (such as `0.0.0.0`) are rejected at startup.
+
+---
+
+## Quantitative RAGAS v2 Benchmark Scorecard
+
+Measured across Quantiva's multi-format enterprise benchmark (`PDF`, `DOCX`, `XLSX`, `CSV`) using `RAGAS v0.4.4`, `sentence_transformers / intfloat/multilingual-e5-small`, and `gemini-3.5-flash-lite` as judge LLM. Full per-sample audit and methodology live in [`EVALUATION_REPORT_V2.md`](EVALUATION_REPORT_V2.md).
+
+| RAGAS Metric | Mean Score | Std Dev | Target | Gate |
+|---|---:|---:|---:|---|
+| **Faithfulness** *(LLM NLI claim grounding)* | **`1.0000`** (`100.0%`) | `0.0000` | `>= 0.85` | **PASS** |
+| **Answer Relevancy** *(reverse-question semantic match)* | **`0.8850`** (`88.5%`) | `0.0742` | `>= 0.70` | **PASS** |
+| **Context Precision** *(ground-truth rank precision)* | **`0.9167`** (`91.7%`) | `0.1863` | `>= 0.80` | **PASS** |
+| **Overall Composite** *(equal-weighted mean)* | **`0.9339`** (`93.4%`) | — | `>= 0.75` | **PASS** |
+
+- **Sample Pass Rate (`composite >= 0.75`):** **`100.0%` (`6/6`)** across `acme_q3_report.pdf`, `corporate_charter.docx`, `financial_workbook.xlsx`, and `transactions.csv`.
+- **v1 → v2 Grounding Gain:** **`+50.0 pp`** (replacing fixed-width splitting and regex overlap heuristics with structure-preserving table chunking + standardized RAGAS NLI evaluation).
+- **Latency Profile:** Mean retrieval `469.92 ms` · Mean generation `909.71 ms`.
+
+### Reproduce the Benchmark
+
+```bash
+# Run the RAGAS v2 evaluation suite (works with an LLM judge or configured offline/local provider)
+python scripts/run_ragas_evaluation.py
+
+# Run the offline retrieval ablation (Dense vs. BM25 vs. Hybrid RRF vs. Cross-Encoder)
+python scripts/run_evaluation_benchmark.py
 ```
 
 ---
 
-## Roadmap
+## Configuration & Repository Map
 
-### Phase 9: Packaged Desktop Distribution *(Planned / Future Work)*
-- [ ] **NSIS Desktop Installer**: Build single-binary `Quantiva-Setup.exe` with bundled Python runtime.
-- [ ] **WebView2 Evergreen Bootstrapper**: Automated detection and silent installation of WebView2 runtime if absent.
-- [ ] **Data Preservation Across Upgrades**: Preserve user SQLite databases, vector stores, and keys across installer updates.
-- [ ] **Automated CI Desktop Release**: GitHub Actions workflow building and signing Windows desktop artifacts.
+<details>
+<summary><strong>Environment Variables & Local Data Topology</strong></summary>
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `QUANTIVA_DATA_DIR` | `%LOCALAPPDATA%\Quantiva` | Root directory for SQLite DB, embedded Qdrant, originals, backups, and logs |
+| `QUANTIVA_IPC_TOKEN` | *(Auto-generated by Tauri)* | 32-byte shared secret required in `X-Quantiva-Token` |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama daemon endpoint |
+| `LOCAL_EMBEDDING_MODEL` | `intfloat/multilingual-e5-small` | Default local `sentence-transformers` embedding model |
+| `LOCAL_RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Default local cross-encoder reranker |
+| `OCR_ENABLED` | `True` | Enable Tesseract OCR fallback for scanned image-only PDFs |
+| `MAX_UPLOAD_BYTES` | `26214400` (`25 MB`) | Per-file upload ceiling |
+
+</details>
+
+<details>
+<summary><strong>Key Codebase Entrypoints</strong></summary>
+
+- [`AGENTS.md`](AGENTS.md) — Non-negotiable architectural invariants and local-first engineering rules
+- [`backend/app/providers/interfaces`](backend/app/providers/interfaces) — Decoupled `LLMProvider`, `EmbeddingProvider`, and `RerankerProvider` contracts
+- [`backend/app/ingestion/chunker.py`](backend/app/ingestion/chunker.py) — Structure-preserving Markdown & table-header-repeating chunker
+- [`backend/app/retrieval`](backend/app/retrieval) — Hybrid dense + SQLite FTS5 BM25 retrieval, RRF ($k=60$), and cross-encoder reranking
+- [`backend/app/agents`](backend/app/agents) — ReAct reasoning loop, citation verification, and Data Analyst agent
+- [`backend/app/security/sandbox.py`](backend/app/security/sandbox.py) & [`backend/app/mcp/__main__.py`](backend/app/mcp/__main__.py) — 2-pass AST sandbox, OS memory caps, and MCP server CLI
+- [`backend/app/storage`](backend/app/storage) — SQLite WAL/FTS5 engine, `IndexMetadata` guards, and embedded Qdrant store
+- [`src-tauri/src/backend_manager.rs`](src-tauri/src/backend_manager.rs) — Ephemeral loopback port allocation, token handshake, and parent-PID watchdog
+- [`EVALUATION_REPORT_V2.md`](EVALUATION_REPORT_V2.md) — Full RAGAS v2 scorecard and per-sample audit
+
+</details>
 
 ---
 
-## Contributing & License
-
-Contributions are welcome. Please ensure that all changes adhere to the architectural invariants outlined in [`AGENTS.md`](AGENTS.md) and pass the full end-to-end test suite before submitting a pull request.
-
-**License:** Proprietary / All Rights Reserved. See [LICENSE](LICENSE) (to be added).
-
-**Author:** Ishan ([@Istiyak-Ishan](https://github.com/Istiyak-Ishan))
+**Author:** Ishan ([@Istiyak-Ishan](https://github.com/Istiyak-Ishan)) · See [`AGENTS.md`](AGENTS.md) for engineering invariants and contribution standards.

@@ -9,6 +9,7 @@ interface DesktopMockOptions {
   failInitialHealthUntilRestart?: boolean;
   emptyOnboarding?: boolean;
   evalNoMetrics?: boolean;
+  agenticPythonConversation?: boolean;
 }
 
 interface DesktopMockState {
@@ -338,7 +339,106 @@ async function installTauriAndMockBackend(
       });
     }
 
-    if (path.endsWith('/jobs') || path.endsWith('/conversations')) {
+    if (path.endsWith('/jobs')) {
+      return json([]);
+    }
+
+    if (path.endsWith('/conversations')) {
+      if (options.agenticPythonConversation) {
+        return json([
+          {
+            id: 'conv-py-1',
+            knowledge_base_id: 'kb-1',
+            title: 'Q3 Financial Margin Analysis',
+            model_config_id: 'llm-default-1',
+            created_at: '2026-10-01T12:00:00.000Z',
+            updated_at: '2026-10-01T12:01:00.000Z',
+          },
+        ]);
+      }
+      return json([]);
+    }
+
+    const convMessagesMatch = path.match(/\/conversations\/([^/]+)\/messages$/);
+    if (convMessagesMatch) {
+      if (options.agenticPythonConversation && convMessagesMatch[1] === 'conv-py-1') {
+        return json([
+          {
+            id: 'msg-user-1',
+            conversation_id: 'conv-py-1',
+            role: 'user',
+            content: 'Compute the Q1-Q3 total revenue and verify sandbox isolation.',
+            created_at: '2026-10-01T12:00:10.000Z',
+          },
+          {
+            id: 'msg-asst-1',
+            conversation_id: 'conv-py-1',
+            role: 'assistant',
+            content: 'Total Q1–Q3 revenue is **415.8 USD_M** [1].',
+            reasoning_trace: {
+              thoughts: [
+                'Extracting quarterly figures and computing totals in the AST-verified Python sandbox.',
+              ],
+              tool_calls: [
+                {
+                  tool: 'run_python_analysis',
+                  input: {
+                    code: "revenues = [124.5, 139.0, 152.3]\ntotal_rev = round(sum(revenues), 1)\nprint(f'QuarterSum | {total_rev} USD_M')",
+                  },
+                  output: JSON.stringify({
+                    duration_ms: 14.2,
+                    error: null,
+                    exit_code: 0,
+                    stderr: '',
+                    stdout: 'QuarterSum | 415.8 USD_M\n',
+                    success: true,
+                    timed_out: false,
+                  }),
+                },
+                {
+                  tool: 'run_python_analysis',
+                  input: {
+                    code: "import subprocess\nsubprocess.run(['whoami'])",
+                  },
+                  output: JSON.stringify({
+                    duration_ms: 0.4,
+                    error:
+                      "SandboxSecurityError: Import of 'subprocess' is disallowed by LocalPythonSandbox AST policy",
+                    exit_code: null,
+                    stderr: '',
+                    stdout: '',
+                    success: false,
+                    timed_out: false,
+                  }),
+                },
+              ],
+            },
+            citations: [
+              {
+                index: 1,
+                marker: '[1]',
+                chunk_id: 'chk-1',
+                source_file: 'q3-report.pdf',
+                page_number: 4,
+                quote: 'Quarterly revenues: 124.5, 139.0, 152.3',
+              },
+            ],
+            retrieved_chunks: [
+              {
+                chunk_id: 'chk-1',
+                document_id: 'doc-1',
+                content: 'Quarterly revenues: 124.5, 139.0, 152.3',
+                score: 0.94,
+                source_file: 'q3-report.pdf',
+                page_number: 4,
+              },
+            ],
+            latency_ms: 840,
+            model_used: 'qwen2.5:7b',
+            created_at: '2026-10-01T12:00:15.000Z',
+          },
+        ]);
+      }
       return json([]);
     }
 
@@ -536,4 +636,44 @@ test('Eval dashboard renders honest N/A and Not Run empty states when metrics ar
   await expect(page.getByText('100%')).toHaveCount(0);
   await expect(page.getByText('18.4 ms')).toHaveCount(0);
   await expect(page.getByText('+0.0 MB')).toHaveCount(0);
+});
+
+test('Agentic chat message renders Sandboxed Python Execution badge, code snippet, stdout, and AST policy block with zero console errors', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    consoleErrors.push(err.message);
+  });
+
+  await installTauriAndMockBackend(page, { agenticPythonConversation: true });
+
+  await page.goto('/chat/');
+  const traceToggle = page.getByRole('button', { name: /Agent Reasoning & Tool Trace/i });
+  await expect(traceToggle).toBeVisible();
+  await traceToggle.click();
+
+  await expect(
+    page.getByText('Sandboxed Python Execution · AST-Verified · 512 MiB Cap').first()
+  ).toBeVisible();
+  await expect(page.getByText('total_rev = round(sum(revenues), 1)')).toBeVisible();
+  await expect(page.getByText('QuarterSum | 415.8 USD_M')).toBeVisible();
+  await expect(page.getByText('{"duration_ms"')).toHaveCount(0);
+
+  const copyCodeBtn = page.getByRole('button', { name: 'Copy Code' }).first();
+  await expect(copyCodeBtn).toBeVisible();
+  await copyCodeBtn.click();
+  await expect(page.getByRole('button', { name: 'Copied' }).first()).toBeVisible();
+
+  await expect(page.getByText('Blocked by AST Security Policy')).toBeVisible();
+  await expect(
+    page.getByText(/Import of 'subprocess' is disallowed by LocalPythonSandbox AST policy/i)
+  ).toBeVisible();
+
+  expect(consoleErrors).toEqual([]);
 });

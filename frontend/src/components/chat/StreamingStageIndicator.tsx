@@ -7,7 +7,6 @@ import {
   Terminal,
   Sparkles,
   Loader2,
-  CheckCircle2,
   Cpu,
 } from 'lucide-react';
 

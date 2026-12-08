@@ -5,11 +5,9 @@ import {
   Database,
   X,
   Layers,
-  Sparkles,
   Loader2,
   AlertTriangle,
   CheckCircle2,
-  ShieldCheck,
 } from 'lucide-react';
 import {
   createKnowledgeBase,

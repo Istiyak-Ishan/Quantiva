@@ -265,7 +265,7 @@ Quantiva/
 │   └── benchmark_results.json      # Raw evaluation telemetry
 ├── docs/                           # Architecture specs and migration documentation
 │   └── archive/README_v1.md        # Archived cloud-stack README
-├── QUANTIVA_EVALUATION_REPORT.md   # Empirically measured evaluation report
+├── EVALUATION_REPORT_V2.md         # Standardized RAGAS v2 evaluation report
 └── AGENTS.md                       # Architectural rules and invariants
 ```
 
@@ -273,7 +273,7 @@ Quantiva/
 
 ## Evaluation Results
 
-All metrics below are copied verbatim from [`QUANTIVA_EVALUATION_REPORT.md`](QUANTIVA_EVALUATION_REPORT.md) and were measured by [`scripts/run_evaluation_benchmark.py`](scripts/run_evaluation_benchmark.py) on a Windows 10 host (AMD64 6-Core CPU, 16 GB RAM, NVIDIA GeForce RTX 4060):
+All metrics below reflect legacy v1 ablation benchmark telemetry measured by [`scripts/run_evaluation_benchmark.py`](scripts/run_evaluation_benchmark.py) alongside the canonical RAGAS v2 scorecard in [`EVALUATION_REPORT_V2.md`](EVALUATION_REPORT_V2.md) on a Windows 10 host (AMD64 6-Core CPU, 16 GB RAM, NVIDIA GeForce RTX 4060):
 
 ### Retrieval Ablation Benchmark ($K=5$)
 
@@ -290,7 +290,7 @@ All metrics below are copied verbatim from [`QUANTIVA_EVALUATION_REPORT.md`](QUA
 - **Lexical Faithfulness:** `100.00%`
 - **Sandboxed Agent Execution:** `Passed` in `81.95 ms` via `LocalPythonSandbox`
 
-For full methodology and ingestion throughput details, see [QUANTIVA_EVALUATION_REPORT.md](QUANTIVA_EVALUATION_REPORT.md).
+For the standardized RAGAS v2 evaluation scorecard and methodology, see [EVALUATION_REPORT_V2.md](EVALUATION_REPORT_V2.md).
 
 ---
 

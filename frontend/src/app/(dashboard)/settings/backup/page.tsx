@@ -7,12 +7,9 @@ import {
   Upload,
   HardDrive,
   CheckCircle2,
-  AlertTriangle,
   Loader2,
-  Clock,
   FileCheck,
   RefreshCw,
-  FolderOpen,
 } from 'lucide-react';
 import {
   listWorkspaceBackups,
@@ -55,7 +52,7 @@ export default function BackupRestorePage() {
         text: `Backup created successfully! Archive: ${res.filename} (${(res.size_bytes / (1024 * 1024)).toFixed(2)} MB)`,
       });
       await fetchBackups();
-    } catch (err) {
+    } catch {
       setBackupMessage({
         type: 'error',
         text: 'Failed to create backup. Please verify disk write permissions.',
@@ -82,7 +79,7 @@ export default function BackupRestorePage() {
         type: 'success',
         text: `Workspace successfully restored from archive! Status: ${res.status}`,
       });
-    } catch (err) {
+    } catch {
       setBackupMessage({
         type: 'error',
         text: 'Failed to restore backup archive. Check archive schema integrity.',

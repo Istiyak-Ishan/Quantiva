@@ -2,7 +2,6 @@
 
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { isTauriDesktop } from '@/lib/api-client';
 
 export default function Home() {
   const router = useRouter();

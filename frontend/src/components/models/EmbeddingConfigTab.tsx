@@ -10,12 +10,9 @@ import {
   Play,
   Loader2,
   Trash2,
-  AlertCircle,
   Star,
-  Key,
   Eye,
   EyeOff,
-  Check,
   ShieldAlert,
 } from 'lucide-react';
 import {
@@ -23,7 +20,6 @@ import {
   EmbeddingTestResult,
   testEmbeddingConnection,
   createEmbeddingConfig,
-  updateEmbeddingConfig,
   deleteEmbeddingConfig,
 } from '@/lib/api';
 
@@ -58,7 +54,7 @@ export function EmbeddingConfigTab({ configs, onRefresh }: EmbeddingConfigTabPro
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [isDefault, setIsDefault] = useState(false);
+  const [isDefault] = useState(false);
 
   // Testing & Saving States
   const [isTesting, setIsTesting] = useState(false);
@@ -158,7 +154,7 @@ export function EmbeddingConfigTab({ configs, onRefresh }: EmbeddingConfigTabPro
     try {
       await deleteEmbeddingConfig(id);
       onRefresh();
-    } catch (err) {
+    } catch {
       alert('Failed to delete embedding configuration');
     }
   };

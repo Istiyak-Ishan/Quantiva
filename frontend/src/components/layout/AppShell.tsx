@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useTransition } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -22,7 +22,6 @@ import {
   CheckCircle2,
   HardDrive,
   Loader2,
-  Wifi,
   WifiOff,
   FolderOpen,
   Wand2,
@@ -65,7 +64,6 @@ const NAV_ITEMS: NavItem[] = [
 
 export function AppShell({ children }: AppShellProps) {
   const pathname = usePathname();
-  const [, startTransition] = useTransition();
 
   // Sidebar collapse state
   const [collapsed, setCollapsed] = useState(false);

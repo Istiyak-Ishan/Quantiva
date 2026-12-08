@@ -328,6 +328,7 @@ export const createSession = async (
   _documentIds: string[] = [],
   kbId?: string,
 ): Promise<SessionResponse> => {
+  void _documentIds;
   let targetKbId = kbId;
   if (!targetKbId) {
     const kbs = await getKnowledgeBases();

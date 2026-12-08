@@ -14,11 +14,9 @@ import {
   ArrowLeft,
   Loader2,
   Key,
-  Database,
   Eye,
   EyeOff,
   RefreshCw,
-  HardDrive,
   Check,
 } from 'lucide-react';
 import {
@@ -72,7 +70,7 @@ export function FirstLaunchWizard({
 
   // Local model choices
   const [selectedLocalModel, setSelectedLocalModel] = useState<string>('qwen2.5:7b');
-  const [localEmbeddingModel, setLocalEmbeddingModel] = useState<string>('all-MiniLM-L6-v2');
+  const [localEmbeddingModel] = useState<string>('all-MiniLM-L6-v2');
 
   // Cloud model choices
   const [cloudProvider, setCloudProvider] = useState<'gemini' | 'openai'>('gemini');

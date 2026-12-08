@@ -2,7 +2,6 @@
 
 import React, { useEffect, useState } from 'react';
 import {
-  Settings,
   Cpu,
   Database,
   FolderOpen,
@@ -10,8 +9,6 @@ import {
   HardDrive,
   RefreshCw,
   FileText,
-  AlertCircle,
-  CheckCircle2,
   Loader2,
   ArrowRight,
 } from 'lucide-react';
@@ -91,7 +88,7 @@ export default function SystemSettingsPage() {
         await invokeTauriCommand('restart_backend');
       }
       window.location.reload();
-    } catch (err) {
+    } catch {
       alert('Failed to restart backend');
     }
   };

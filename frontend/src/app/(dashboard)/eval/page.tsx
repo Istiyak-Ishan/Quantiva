@@ -23,15 +23,9 @@ import {
   Play,
   Loader2,
   Database,
-  Layers,
-  Sparkles,
   Trophy,
   Cpu,
-  FileText,
   AlertCircle,
-  RefreshCw,
-  ChevronDown,
-  ChevronRight,
   Code2,
 } from 'lucide-react';
 import {

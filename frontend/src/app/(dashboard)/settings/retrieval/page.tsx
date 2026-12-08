@@ -2,18 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import {
-  Sliders,
   CheckCircle2,
   RotateCcw,
   Loader2,
-  Layers,
-  Search,
-  Sparkles,
 } from 'lucide-react';
 import {
   getRetrievalSettings,
   updateRetrievalSettings,
-  RetrievalConfig,
 } from '@/lib/api';
 
 export default function RetrievalSettingsPage() {

@@ -4,14 +4,11 @@ import React, { useEffect, useState } from 'react';
 import {
   X,
   Layers,
-  FileText,
   Table as TableIcon,
   Search,
-  CheckCircle2,
   Copy,
   Check,
   Loader2,
-  BookOpen,
 } from 'lucide-react';
 import { DocumentChunk, getDocumentChunks, DocumentItem } from '@/lib/api';
 

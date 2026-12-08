@@ -9,20 +9,15 @@ import {
   Files,
   Cpu,
   Sparkles,
-  HardDrive,
   CheckCircle2,
   ArrowRight,
   Plus,
-  RefreshCw,
-  FolderOpen,
   Layers,
   UploadCloud,
   Sliders,
   Clock,
   Loader2,
   AlertTriangle,
-  Play,
-  RotateCw,
   X,
 } from 'lucide-react';
 import {
@@ -45,7 +40,6 @@ import {
   EmbeddingConfig,
   ProcessingJob,
 } from '@/lib/api';
-import { invokeTauriCommand, isTauriDesktop } from '@/lib/api-client';
 import { CreateKBModal } from '@/components/knowledge-bases/CreateKBModal';
 
 interface SessionItem {
@@ -59,8 +53,8 @@ export default function DashboardPage() {
   const router = useRouter();
   const [kbs, setKbs] = useState<KnowledgeBaseItem[]>([]);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
-  const [storage, setStorage] = useState<StorageStatus | null>(null);
-  const [hw, setHw] = useState<SystemHardware | null>(null);
+  const [, setStorage] = useState<StorageStatus | null>(null);
+  const [, setHw] = useState<SystemHardware | null>(null);
   const [llmConfigs, setLlmConfigs] = useState<LLMConfig[]>([]);
   const [embeddingConfigs, setEmbeddingConfigs] = useState<EmbeddingConfig[]>([]);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
@@ -123,18 +117,6 @@ export default function DashboardPage() {
     return () => clearInterval(interval);
   }, [loadDashboardData]);
 
-  const handleOpenStorage = async () => {
-    try {
-      if (isTauriDesktop()) {
-        await invokeTauriCommand('open_data_folder');
-      } else if (storage?.current_data_dir) {
-        window.alert(`Quantiva Data Directory:\n${storage.current_data_dir}`);
-      }
-    } catch (err) {
-      console.error('Failed to open data folder:', err);
-    }
-  };
-
   const handleSeedDemo = async () => {
     setSeedingDemo(true);
     setSeedError(null);
@@ -150,13 +132,6 @@ export default function DashboardPage() {
     } finally {
       setSeedingDemo(false);
     }
-  };
-
-  const formatBytes = (bytes?: number) => {
-    if (!bytes || bytes <= 0) return '0 MB';
-    const mb = bytes / (1024 * 1024);
-    if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-    return `${mb.toFixed(0)} MB`;
   };
 
   // Active models

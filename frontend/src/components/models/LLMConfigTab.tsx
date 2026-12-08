@@ -10,17 +10,10 @@ import {
   Play,
   Loader2,
   Trash2,
-  Key,
   Eye,
   EyeOff,
   DownloadCloud,
-  Layers,
   Star,
-  Zap,
-  Globe,
-  Sliders,
-  Check,
-  X,
 } from 'lucide-react';
 import {
   LLMConfig,
@@ -59,7 +52,7 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
   const [showApiKey, setShowApiKey] = useState(false);
   const [temperature, setTemperature] = useState(0.2);
   const [maxTokens, setMaxTokens] = useState(4096);
-  const [isDefault, setIsDefault] = useState(false);
+  const [isDefault] = useState(false);
 
   // Testing & Saving States
   const [isTesting, setIsTesting] = useState(false);
@@ -169,7 +162,7 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
     try {
       await updateLLMConfig(cfg.id, { is_default: true });
       onRefresh();
-    } catch (err) {
+    } catch {
       alert('Failed to set default configuration');
     }
   };
@@ -180,7 +173,7 @@ export function LLMConfigTab({ configs, ollama, onRefresh }: LLMConfigTabProps) 
     try {
       await deleteLLMConfig(id);
       onRefresh();
-    } catch (err) {
+    } catch {
       alert('Failed to delete configuration');
     }
   };

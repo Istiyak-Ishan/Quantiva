@@ -1,15 +1,12 @@
 "use client";
 
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Cpu,
   Server,
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
-  HardDrive,
-  Sparkles,
-  Zap,
 } from 'lucide-react';
 import { SystemHardware, OllamaStatus } from '@/lib/api';
 

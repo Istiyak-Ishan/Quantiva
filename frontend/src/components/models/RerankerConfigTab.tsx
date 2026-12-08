@@ -10,11 +10,8 @@ import {
   Play,
   Loader2,
   Check,
-  ShieldCheck,
-  Key,
   Eye,
   EyeOff,
-  Sparkles,
   ToggleLeft,
   ToggleRight,
 } from 'lucide-react';
@@ -106,7 +103,7 @@ export const RERANKER_PRESETS = [
 
 export function RerankerConfigTab() {
   const [retrievalConfig, setRetrievalConfig] = useState<RetrievalConfig | null>(null);
-  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [, setLoadingConfig] = useState(true);
 
   // Form State
   const [enableReranker, setEnableReranker] = useState(true);
